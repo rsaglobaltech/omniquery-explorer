@@ -305,8 +305,13 @@ def _missing_where_index(root: exp.Expression, ctx: RuleContext) -> list[PerfFin
                     severity=FindingSeverity.INFO,
                     message=f"Filter on {table_name}.{col.name} has no index "
                     "with that leading column.",
-                    suggestion=f"Consider: CREATE INDEX idx_{table_name}_"
-                    f"{col.name} ON {table_name} ({col.name});",
+                    # DDL is a SUGGESTION for the team's migration pipeline
+                    # (Flyway/Liquibase/Alembic) — this tool never executes
+                    # it, and applying it by hand would desync managed
+                    # schemas.
+                    suggestion=f"Add via your migration tool: CREATE INDEX "
+                    f"idx_{table_name}_{col.name} ON {table_name} "
+                    f"({col.name});",
                 )
             )
     return out

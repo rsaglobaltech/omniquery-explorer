@@ -136,3 +136,36 @@ class TestCteAliasNotATable:
 
         sql = "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent"
         assert referenced_tables(sql) == ["orders"]
+
+
+class TestDdlNeverExecutable:
+    """Invariant: recommended indexes are TEXT for the migration pipeline.
+
+    Even if a CREATE INDEX string ever leaked into an execution path,
+    sql_guard rejects all DDL at the AST level — documented here so the
+    guarantee survives refactors.
+    """
+
+    def test_create_index_rejected_by_guard(self):
+        import pytest
+
+        from omniquery.infrastructure.db.sql_guard import (
+            SqlGuardError,
+            assert_read_only,
+        )
+
+        with pytest.raises(SqlGuardError):
+            assert_read_only("CREATE INDEX idx_x ON orders (status)")
+
+    def test_create_index_inside_cte_rejected(self):
+        import pytest
+
+        from omniquery.infrastructure.db.sql_guard import (
+            SqlGuardError,
+            assert_read_only,
+        )
+
+        with pytest.raises(SqlGuardError):
+            assert_read_only(
+                "WITH x AS (SELECT 1) CREATE INDEX idx_y ON t (c)"
+            )

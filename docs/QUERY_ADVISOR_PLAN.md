@@ -391,7 +391,8 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 3. OmniTune detecta el lenguaje (anotación `@Query`, string SQL, fichero), extrae la query.
 4. Manda `{ query, language, profile_id }` al backend (streaming).
 5. Muestra resultado en tool window: SQL optimizado, findings con severidad, diff, coste antes→después,
-   índices recomendados con botón "copiar `CREATE INDEX`".
+   índices recomendados con botón **"Copy as Flyway migration"** (genera el fichero
+   `V<n>__add_index_….sql` listo para el directorio de migraciones — nunca lo aplica).
 6. **Quick-fix**: "Replace with optimized query" reemplaza la selección por la versión optimizada.
 
 ### 10.3 Componentes
@@ -415,10 +416,19 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 - **OpenTelemetry**: spans `usecase.optimize`, `optimize.translate`, `optimize.explain_before`,
   `optimize.rewrite`, `optimize.explain_after`, igual que los nodos LangGraph actuales.
 - **sql_guard** en entrada y salida (innegociable: read-only).
+- **Los índices recomendados son TEXTO, jamás se ejecutan.** Regla dura: muchas DBs están
+  gestionadas por migraciones del backend (Flyway/Liquibase/Alembic); un `CREATE INDEX` aplicado
+  a mano desincroniza el esquema versionado y rompe test/producción. Por eso:
+  1. `recommended_indexes` es una lista de strings en la respuesta — ningún código los ejecuta.
+  2. `sql_guard` rechaza todo DDL por AST en cualquier camino de ejecución (test
+     `TestDdlNeverExecutable` documenta el invariante).
+  3. CLI/plugin presentan el DDL como "añádelo vía tu herramienta de migraciones", nunca
+     como acción aplicable.
+  4. Despliegue recomendado: rol de DB **read-only** — defensa en profundidad, ni la app
+     podría crear índices aunque tuviera un bug.
 - **PiiPolicy** sobre el esquema antes de enviarlo al LLM.
 - **BudgetTracker**: el optimizador cuenta contra la cuota por sesión.
 - **Logging JSON estructurado** con `session_id`.
-- Recordatorio prod: rol de DB **read-only** para EXPLAIN.
 
 ---
 

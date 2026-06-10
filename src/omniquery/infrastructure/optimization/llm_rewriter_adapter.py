@@ -66,7 +66,7 @@ Rules:
 Respond with a JSON object (and nothing else) shaped as:
 {{
   "optimized_sql": "<the rewritten SELECT>",
-  "recommended_indexes": ["CREATE INDEX ... ;"],
+  "recommended_indexes": ["CREATE INDEX ... ;  -- suggestions for the team's migration tool (Flyway/Liquibase); never executed by this system"],
   "explanation": "<short markdown explanation of what changed and why>"
 }}"""
 

@@ -355,7 +355,12 @@ async def _run_optimize(
         print_info("No se encontró una reescritura que mejore el plan; la query se mantiene.")
 
     if result.recommended_indexes:
-        console.print("\n[bold cyan]Índices recomendados:[/bold cyan]")
+        console.print(
+            "\n[bold cyan]Índices recomendados[/bold cyan] "
+            "[yellow](añádelos vía tu herramienta de migraciones — "
+            "Flyway/Liquibase/Alembic. NO los apliques a mano: "
+            "desincronizarías el esquema gestionado)[/yellow]"
+        )
         for ddl in result.recommended_indexes:
             console.print(f"  [dim]{ddl}[/dim]")
 
