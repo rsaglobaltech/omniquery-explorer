@@ -16,6 +16,35 @@
 
 ---
 
+## ⏳ Estado de implementación (2026-06-10, rama `feature/query-optimization`)
+
+**Fase 1 COMPLETADA** (commit `07349e9`). Verificado: 249 unit tests, ruff, mypy, bandit,
+smoke test CLI contra SQLite (ejemplo canónico §6.1 colapsado por `REDUNDANT_SELF_SUBQUERY`,
+0 llamadas LLM).
+
+| Pieza | Estado | Notas |
+|---|---|---|
+| Entidades dominio (§3) | ✅ | `domain/entities/optimization.py` + `RewriteCandidate`. |
+| Puerto inbound (§4) | ✅ | Nombre real: `QueryOptimizerUseCase` (no `QueryOptimizerPort`). |
+| `PlanAnalyzerPort` + adapter (§4) | ✅ | PG/MySQL/SQLite. Oracle/DuckDB → `None` (sin plan portable). |
+| `IndexCatalogPort` + adapter (§4) | ✅ | PG/MySQL/SQLite. Oracle (`ALL_INDEXES`) pendiente. |
+| `QueryRewriterPort` + LLM adapter (§4) | ✅ | Fallback sobre `LlmPort.chat`; salida re-guardada. |
+| `DialectTranslatorPort` HQL→SQL (§4, §7) | ❌ Fase 2 | `language != sql` devuelve error explícito. |
+| `OptimizeQueryUseCase` (§5) | ✅ | Sin persistencia (paso 12) ni spans OTel propios (§11) aún. |
+| Reglas estáticas (§6) | ✅ 9/10 | Implementadas + `ORDER_BY_NO_LIMIT` extra. Faltan: `IMPLICIT_CAST`, `DISTINCT_AS_FIX`. |
+| Reglas Hibernate (§6) | ❌ Fase 2 | Requieren HQL/anotaciones. |
+| Preprocesado `@Query` (§6.1) | ❌ Fase 2/3 | `query_extractor.py` backend + PSI en plugin. |
+| Rewrites AST (§6.2) | ✅ 3 | IN→EXISTS, redundant-self-subquery (PK probado), sqlglot optimizer (no probado, solo gana con plan medido). Projection pruning / CTE extraction vía sqlglot pipeline. |
+| Pipeline dos niveles (§6.3) | ✅ parcial | Ruta rápida sin LLM + `asyncio.gather` (índices‖plan). No LangGraph dedicado ni semantic cache ni streaming de explicación. |
+| CLI `omniquery optimize` (§9.1) | ✅ | Sin `--lang` (solo SQL en fase 1). |
+| `POST /optimize` + SSE (§9.2) | ❌ Fase 2 | |
+| Config `PROFILES` (§9.4) | ❌ Fase 2 | |
+| Plugin OmniTune (§10) | ❌ Fase 3 | |
+| Tests (§12) | ✅ unit | 44 nuevos (reglas, rewrites, parsers de plan). Integration EXPLAIN real + eval harness pendientes. |
+| Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
+
+---
+
 ## 0. Contexto del problema
 
 Los devs escriben queries (vía Hibernate/JPA o SQL nativo) que ralentizan la DB: faltan índices,
@@ -405,26 +434,40 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 
 ## 13. Roadmap por fases
 
-**Fase 1 — Núcleo SQL (backend, sin IDE, sin HQL).** *Mayor valor / menor riesgo.*
-Entidades + puertos · `PlanAnalyzerPort` (generaliza cost_guard) · `IndexCatalogPort` ·
-motor de reglas (8-10 SQL) · `OptimizeQueryUseCase` + `QueryRewriterPort` · guard salida + diff de planes ·
-CLI `omniquery optimize` + tests.
-✅ Optimizar SQL nativo desde CLI con plan antes/después.
+**Fase 1 — Núcleo SQL (backend, sin IDE, sin HQL).** ✅ **HECHA** (`07349e9`)
+- [x] Entidades + puertos
+- [x] `PlanAnalyzerPort` (generaliza cost_guard, devuelve plan) — PG/MySQL/SQLite
+- [x] `IndexCatalogPort` — PG/MySQL/SQLite
+- [x] Motor de reglas (9 reglas SQL)
+- [x] `OptimizeQueryUseCase` + `QueryRewriterPort` (LLM fallback)
+- [x] Guard salida + selección por mejora de plan (≥1.05×) o equivalencia probada
+- [x] CLI `omniquery optimize` + 44 unit tests
+- [x] Fix CTE en `sql_guard.referenced_tables`
 
-**Fase 2 — HTTP + HQL heurístico + perfiles.**
-`POST /optimize` y `/optimize/stream` · `DialectTranslatorPort` (LLM HQL/JPQL→SQL) ·
-reglas Hibernate básicas (N+1, EAGER, multiple bag fetch) · config `PROFILES`.
-✅ API consumible; soporta HQL/JPQL vía `profile_id`.
+**Fase 2 — HTTP + HQL heurístico + perfiles.** ⬜ PENDIENTE
+- [ ] `POST /optimize` + `POST /optimize/stream` (SSE) en `adapters/web`
+- [ ] `DialectTranslatorPort` + impl LLM (HQL/JPQL→SQL) + `--lang` en CLI
+- [ ] `query_extractor.py` (desconcatenar `@Query` Java, parametrizar `:pr`/`?1`)
+- [ ] Reglas Hibernate (N+1, EAGER, multiple bag fetch, pagination+fetch)
+- [ ] Reglas restantes: `IMPLICIT_CAST`, `DISTINCT_AS_FIX`
+- [ ] Config `PROFILES` (`profile_id → connection_url`) en `config.py`
+- [ ] Persistencia de resultados (`PersistenceStore`) + spans OTel `optimize.*`
+- [ ] Índices Oracle (`ALL_INDEXES`)
 
-**Fase 3 — Plugin OmniTune MVP.**
-Action contextual + tool window (diff/findings/plan) + settings + quick-fix de reemplazo ·
-cliente HTTP contra `/optimize/stream` · detección de `@Query`/`createQuery`/SQL nativo.
-✅ El dev selecciona una query Hibernate/JPA y la optimiza dentro del IDE.
+**Fase 3 — Plugin OmniTune MVP.** ⬜ PENDIENTE (repo aparte `omnitune-intellij/`)
+- [ ] Scaffold Kotlin + Gradle `org.jetbrains.intellij` + `plugin.xml`
+- [ ] `OptimizeQueryAction` (extracción PSI de `@Query`/`createQuery`/SQL)
+- [ ] `OmniTuneToolWindow` (diff, findings, plan) + Settings (`PasswordSafe`)
+- [ ] Quick-fix "Replace with optimized query"
+- [ ] Cliente HTTP contra `/optimize/stream`
 
-**Fase 4 — Fidelidad y polish.**
-`HibernateSidecarTranslator` (traducción exacta) · validación de equivalencia por muestreo (no-prod) ·
-inspection en tiempo real con reglas estáticas · recomendación de índices con DDL + impacto estimado ·
-harness de eval + dashboard de métricas.
+**Fase 4 — Fidelidad y polish.** ⬜ PENDIENTE
+- [ ] `HibernateSidecarTranslator` (traducción exacta vía Hibernate real)
+- [ ] Validación de equivalencia por muestreo (no-prod)
+- [ ] Inspection en tiempo real (reglas estáticas, debounce)
+- [ ] Semantic cache para optimize + streaming de explicación markdown
+- [ ] Integration tests EXPLAIN real + eval harness (`equivalence_rate`, `false_rewrite_rate`)
+- [ ] Recomendación de índices con impacto estimado + dashboard
 
 ---
 
