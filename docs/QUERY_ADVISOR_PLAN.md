@@ -18,9 +18,10 @@
 
 ## ⏳ Estado de implementación (2026-06-10, rama `feature/query-optimization`)
 
-**Fase 1 COMPLETADA** (commit `07349e9`). Verificado: 249 unit tests, ruff, mypy, bandit,
-smoke test CLI contra SQLite (ejemplo canónico §6.1 colapsado por `REDUNDANT_SELF_SUBQUERY`,
-0 llamadas LLM).
+**Fase 1 COMPLETADA** (`07349e9`) · **Fase 2 COMPLETADA** (`097b30d`).
+Verificado: 288 unit tests, ruff, mypy, bandit, smoke CLI (ejemplo §6.1 con `@Query` Java
+crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y smoke HTTP
+(`POST /optimize` con `profile_id`, 200 + rewrite; perfil desconocido → 400).
 
 | Pieza | Estado | Notas |
 |---|---|---|
@@ -29,18 +30,18 @@ smoke test CLI contra SQLite (ejemplo canónico §6.1 colapsado por `REDUNDANT_S
 | `PlanAnalyzerPort` + adapter (§4) | ✅ | PG/MySQL/SQLite. Oracle/DuckDB → `None` (sin plan portable). |
 | `IndexCatalogPort` + adapter (§4) | ✅ | PG/MySQL/SQLite. Oracle (`ALL_INDEXES`) pendiente. |
 | `QueryRewriterPort` + LLM adapter (§4) | ✅ | Fallback sobre `LlmPort.chat`; salida re-guardada. |
-| `DialectTranslatorPort` HQL→SQL (§4, §7) | ❌ Fase 2 | `language != sql` devuelve error explícito. |
+| `DialectTranslatorPort` HQL→SQL (§4, §7) | ✅ | `LlmHqlTranslatorAdapter` (heurístico LLM); sidecar Hibernate F4. `spring_data` sigue rechazado. |
 | `OptimizeQueryUseCase` (§5) | ✅ | Sin persistencia (paso 12) ni spans OTel propios (§11) aún. |
-| Reglas estáticas (§6) | ✅ 9/10 | Implementadas + `ORDER_BY_NO_LIMIT` extra. Faltan: `IMPLICIT_CAST`, `DISTINCT_AS_FIX`. |
-| Reglas Hibernate (§6) | ❌ Fase 2 | Requieren HQL/anotaciones. |
-| Preprocesado `@Query` (§6.1) | ❌ Fase 2/3 | `query_extractor.py` backend + PSI en plugin. |
+| Reglas estáticas (§6) | ✅ 11 | Las 10 del plan + `ORDER_BY_NO_LIMIT` extra. |
+| Reglas Hibernate (§6) | ✅ 2/4 | `MULTIPLE_BAG_FETCH`, `PAGINATION_WITH_FETCH` (texto HQL). `N_PLUS_ONE`/`EAGER_FETCH_ABUSE` necesitan anotaciones de entidad → plugin (F3/F4). |
+| Preprocesado `@Query` (§6.1) | ✅ backend | `query_extractor.py`: desconcatena Java, unescapa, `?N`→`:pN`. Lado PSI en plugin (F3). |
 | Rewrites AST (§6.2) | ✅ 3 | IN→EXISTS, redundant-self-subquery (PK probado), sqlglot optimizer (no probado, solo gana con plan medido). Projection pruning / CTE extraction vía sqlglot pipeline. |
 | Pipeline dos niveles (§6.3) | ✅ parcial | Ruta rápida sin LLM + `asyncio.gather` (índices‖plan). No LangGraph dedicado ni semantic cache ni streaming de explicación. |
-| CLI `omniquery optimize` (§9.1) | ✅ | Sin `--lang` (solo SQL en fase 1). |
-| `POST /optimize` + SSE (§9.2) | ❌ Fase 2 | |
-| Config `PROFILES` (§9.4) | ❌ Fase 2 | |
+| CLI `omniquery optimize` (§9.1) | ✅ | Con `--lang sql\|hql\|jpql`, `--file`, `--goal`. |
+| `POST /optimize` + SSE (§9.2) | ✅ | SSE emite desde resultado terminado; emisión incremental real con LangGraph (F4). |
+| Config `PROFILES` (§9.4) | ✅ | `PROFILES_MAP="id=url;id2=url2"`; `profile_id` desconocido → 400. |
 | Plugin OmniTune (§10) | ❌ Fase 3 | |
-| Tests (§12) | ✅ unit | 44 nuevos (reglas, rewrites, parsers de plan). Integration EXPLAIN real + eval harness pendientes. |
+| Tests (§12) | ✅ unit | 60+ nuevos (reglas, rewrites, parsers, extractor, perfiles). Integration EXPLAIN real + eval harness pendientes. |
 | Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
 
 ---
@@ -444,15 +445,15 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 - [x] CLI `omniquery optimize` + 44 unit tests
 - [x] Fix CTE en `sql_guard.referenced_tables`
 
-**Fase 2 — HTTP + HQL heurístico + perfiles.** ⬜ PENDIENTE
-- [ ] `POST /optimize` + `POST /optimize/stream` (SSE) en `adapters/web`
-- [ ] `DialectTranslatorPort` + impl LLM (HQL/JPQL→SQL) + `--lang` en CLI
-- [ ] `query_extractor.py` (desconcatenar `@Query` Java, parametrizar `:pr`/`?1`)
-- [ ] Reglas Hibernate (N+1, EAGER, multiple bag fetch, pagination+fetch)
-- [ ] Reglas restantes: `IMPLICIT_CAST`, `DISTINCT_AS_FIX`
-- [ ] Config `PROFILES` (`profile_id → connection_url`) en `config.py`
-- [ ] Persistencia de resultados (`PersistenceStore`) + spans OTel `optimize.*`
-- [ ] Índices Oracle (`ALL_INDEXES`)
+**Fase 2 — HTTP + HQL heurístico + perfiles.** ✅ **HECHA** (`097b30d`)
+- [x] `POST /optimize` + `POST /optimize/stream` (SSE) en `adapters/web`
+- [x] `DialectTranslatorPort` + impl LLM (HQL/JPQL→SQL) + `--lang` en CLI
+- [x] `query_extractor.py` (desconcatenar `@Query` Java, `?N`→`:pN`)
+- [x] Reglas Hibernate: `MULTIPLE_BAG_FETCH`, `PAGINATION_WITH_FETCH` (N+1/EAGER → plugin, F3/F4)
+- [x] Reglas restantes: `IMPLICIT_CAST`, `DISTINCT_AS_FIX`
+- [x] Config `PROFILES` (`PROFILES_MAP`) en `config.py`
+- [ ] Persistencia de resultados (`PersistenceStore`) + spans OTel `optimize.*` → movido a F4
+- [ ] Índices Oracle (`ALL_INDEXES`) → movido a F4
 
 **Fase 3 — Plugin OmniTune MVP.** ⬜ PENDIENTE (repo aparte `omnitune-intellij/`)
 - [ ] Scaffold Kotlin + Gradle `org.jetbrains.intellij` + `plugin.xml`
