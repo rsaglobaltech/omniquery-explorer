@@ -423,6 +423,46 @@ en el método" en "medimos el método".
 
 ---
 
+## 6.5 Referencias del catálogo de reglas (verificabilidad)
+
+El catálogo §6 no es invención propia: cada regla proviene de literatura canónica, docs
+oficiales de motor, o log codes del propio Hibernate. Mapa regla → fuente verificable:
+
+| rule_id | Fuente canónica |
+|---|---|
+| `SELECT_STAR` | Karwin, *SQL Antipatterns*, cap. "Implicit Columns". También jOOQ blog. |
+| `LEADING_WILDCARD_LIKE` | Karwin, cap. "Poor Man's Search Engine"; Winand, use-the-index-luke.com → "LIKE filters" (índice B-tree exige prefijo); PostgreSQL docs `pg_trgm`. |
+| `FUNC_ON_COLUMN_IN_WHERE` | Winand, cap. "Obfuscated Conditions" (sargabilidad); Oracle SQL Tuning Guide (function-based indexes). |
+| `IMPLICIT_CAST` | MySQL Reference Manual, §"Type Conversion in Expression Evaluation" — documenta explícitamente que comparar columna numérica con string anula el índice. |
+| `MISSING_WHERE_INDEX` | MySQL Manual §"Multiple-Column Indexes" (regla left-prefix); Winand, cap. "The Where Clause". |
+| `CARTESIAN_JOIN` | Toda guía de tuning de vendor; Karwin (spaghetti queries). |
+| `CORRELATED_SUBQUERY` | Kim (1982), "On Optimizing an SQL-like Nested Query", ACM TODS — base académica del unnesting; MySQL docs (dependent subquery). |
+| `LARGE_OFFSET` | Winand, use-the-index-luke.com/no-offset — la campaña keyset pagination es suya; *SQL Performance Explained*, cap. "Paging Through Results". |
+| `ORDER_BY_NO_LIMIT` | PostgreSQL docs "Using EXPLAIN" (coste de nodos Sort sobre result set completo). |
+| `IN_LARGE_LIST` | Oracle: límite duro 1000 elementos (`ORA-01795`); jOOQ blog sobre degradación de parseo/plan-cache. |
+| `DISTINCT_AS_FIX` | Lukas Eder (jOOQ), "DISTINCT is a code smell"; regla equivalente en SonarSource RSPEC. |
+| `MULTIPLE_BAG_FETCH` | Hibernate: excepción real `org.hibernate.loader.MultipleBagFetchException`; Mihalcea, *High-Performance Java Persistence* + vladmihalcea.com. |
+| `PAGINATION_WITH_FETCH` | **Log code oficial de Hibernate HHH000104**: "firstResult/maxResults specified with collection fetch; applying in memory" — no es opinión, es el warning del propio ORM. |
+| `N_PLUS_ONE`, `EAGER_FETCH_ABUSE` (F3/F4) | Hibernate User Guide, cap. "Fetching"; Mihalcea (caps. fetching y proyecciones). |
+
+Transformaciones §6.2 (base académica):
+- **Subquery unnesting**: Kim (1982), ACM TODS 7(3).
+- **Decorrelación**: Ganski & Wong (1987), SIGMOD; "magic decorrelation" (Seshadri et al., 1996).
+- **Optimización cost-based** (el principio del torneo por EXPLAIN): Selinger et al. (1979),
+  "Access Path Selection in a Relational Database Management System", SIGMOD.
+
+Libros de cabecera para auditar/ampliar el catálogo:
+1. Bill Karwin — *SQL Antipatterns: Avoiding the Pitfalls of Database Programming* (Pragmatic, 2ª ed. 2022).
+2. Markus Winand — *SQL Performance Explained* (2012) + https://use-the-index-luke.com (gratis).
+3. Vlad Mihalcea — *High-Performance Java Persistence* (2016) + https://vladmihalcea.com.
+4. Docs oficiales: PostgreSQL "Performance Tips", MySQL "Optimization", Oracle "SQL Tuning Guide".
+
+Linters/herramientas que codifican reglas equivalentes (útiles para contrastar):
+sqlfluff, SonarSource (RSPEC SQL/Java), pganalyze, EverSQL, Hypersistence Optimizer (de Mihalcea, mismo
+problema que OmniTune para el lado JPA).
+
+---
+
 ## 7. Traducción HQL/JPQL → SQL (`DialectTranslatorPort`)
 
 1. **Heurística + LLM (MVP, sin JVM)**: el LLM traduce HQL→SQL con el esquema como contexto.
