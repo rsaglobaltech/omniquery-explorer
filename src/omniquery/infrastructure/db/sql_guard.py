@@ -147,11 +147,19 @@ def apply_limit(
 
 
 def referenced_tables(sql: str, engine: EngineType | None = None) -> list[str]:
-    """Return unique base-table names referenced by the query."""
+    """Return unique base-table names referenced by the query.
+
+    CTE aliases (``WITH x AS (...) SELECT ... FROM x``) are not base
+    tables and are excluded — otherwise schema validation would reject
+    any statement that defines a CTE.
+    """
     dialect = dialect_of(engine) if engine else ""
     root = _parse_one(sql, dialect)
+    cte_aliases = {
+        cte.alias_or_name.lower() for cte in root.find_all(exp.CTE)
+    }
     names: list[str] = []
-    seen: set[str] = set()
+    seen: set[str] = set(cte_aliases)
     for node in root.find_all(exp.Table):
         name = node.name
         if name and name.lower() not in seen:

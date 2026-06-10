@@ -193,6 +193,40 @@ def schema(
     asyncio.run(_run_schema(connection_url))
 
 
+@app.command()
+def optimize(
+    query: str | None = typer.Argument(
+        None, help="SQL query to optimize (or use --file)."
+    ),
+    file: str | None = typer.Option(
+        None, "--file", "-f", help="Read the query from a file instead."
+    ),
+    url: str | None = typer.Option(None, "--url", "-u", help="SQLAlchemy async connection URL."),
+    goal: str | None = typer.Option(
+        None, "--goal", "-g", help="Optimization goal hint passed to the rewriter."
+    ),
+) -> None:
+    """
+    Analyse and rewrite a SQL query for performance (developer assistant).
+
+    Detects anti-patterns, compares EXPLAIN plans before/after, and proposes
+    an equivalent but faster statement. The query is never executed.
+
+    Examples:\n
+        omniquery optimize "SELECT * FROM orders WHERE id IN (SELECT id FROM orders WHERE status = 'x')"\n
+        omniquery optimize --file slow_query.sql --goal "reduce p99 latency"
+    """
+    if query is None and file is None:
+        print_error("Provide the SQL inline or via --file.")
+        raise typer.Exit(code=1)
+    if file is not None:
+        from pathlib import Path
+
+        query = Path(file).read_text(encoding="utf-8")
+    connection_url = _require_url(url)
+    asyncio.run(_run_optimize(query or "", connection_url, goal))
+
+
 # ---------------------------------------------------------------------------
 # Async implementations
 # ---------------------------------------------------------------------------
@@ -236,6 +270,92 @@ async def _run_ask(
 
     print_report(result.report or "")
     print_success(f"Análisis completado — {result.row_count} filas procesadas.")
+
+
+async def _run_optimize(
+    query: str, connection_url: str, goal: str | None
+) -> None:
+    from omniquery.domain.entities.optimization import (
+        OptimizationRequest,
+        QueryLanguage,
+    )
+
+    print_banner()
+    container = get_container()
+    use_case = container.optimize_use_case(connection_url)
+    request = OptimizationRequest(
+        original_query=query,
+        language=QueryLanguage.SQL,
+        connection_url=connection_url,
+        goal=goal,
+    )
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("🔧 Optimizando query…", total=None)
+        result = await use_case.optimize(request)
+        progress.update(task, description="Listo.")
+
+    if result.error:
+        print_error(result.error)
+        raise typer.Exit(code=1)
+
+    # Findings table
+    if result.findings:
+        t = RichTable(title="⚠️  Anti-patrones detectados", header_style="bold magenta")
+        t.add_column("Severidad")
+        t.add_column("Regla")
+        t.add_column("Problema")
+        t.add_column("Sugerencia")
+        severity_style = {"info": "cyan", "warn": "yellow", "critical": "red"}
+        for f in result.findings:
+            t.add_row(
+                f"[{severity_style.get(f.severity.value, 'white')}]"
+                f"{f.severity.value.upper()}[/]",
+                f.rule_id,
+                f.message,
+                f.suggestion or "—",
+            )
+        console.print(t)
+        console.print()
+
+    console.print("[bold]SQL original:[/bold]")
+    print_sql(result.original_sql)
+
+    if result.was_rewritten:
+        console.print("[bold green]SQL optimizado:[/bold green]")
+        print_sql(result.optimized_sql)
+        details = [f"Regla aplicada: [bold]{result.applied_rule}[/bold]"]
+        if result.improvement_ratio is not None:
+            details.append(
+                f"Mejora estimada (coste plan): [bold]{result.improvement_ratio:.1f}×[/bold]"
+            )
+        if result.plan_before is not None and result.plan_before.has_cost:
+            details.append(f"Coste antes: {result.plan_before.total_cost:,.0f}")
+        if result.plan_after is not None and result.plan_after.has_cost:
+            details.append(f"Coste después: {result.plan_after.total_cost:,.0f}")
+        details.append(
+            "Equivalencia: "
+            + ("probada (transformación AST)" if result.equivalence_checked
+               else "no probada — revisa manualmente")
+        )
+        print_info(" · ".join(details))
+    else:
+        print_info("No se encontró una reescritura que mejore el plan; la query se mantiene.")
+
+    if result.recommended_indexes:
+        console.print("\n[bold cyan]Índices recomendados:[/bold cyan]")
+        for ddl in result.recommended_indexes:
+            console.print(f"  [dim]{ddl}[/dim]")
+
+    if result.explanation_markdown:
+        print_report(result.explanation_markdown)
+
+    print_success("Análisis de optimización completado.")
 
 
 async def _run_explore(

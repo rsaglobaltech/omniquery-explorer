@@ -3,9 +3,15 @@ from __future__ import annotations
 from functools import lru_cache
 
 from omniquery.application.agents.eda_session_graph import EdaSessionGraph
+from omniquery.application.use_cases.optimize_query_use_case import (
+    OptimizeQueryUseCase,
+)
 from omniquery.application.use_cases.run_eda_use_case import RunEdaUseCase
 from omniquery.config import Settings, get_settings
 from omniquery.domain.ports.inbound.eda_use_case import EdaUseCase
+from omniquery.domain.ports.inbound.query_optimizer_use_case import (
+    QueryOptimizerUseCase,
+)
 from omniquery.domain.ports.outbound.database_port import DatabasePort
 from omniquery.domain.ports.outbound.embedding_port import EmbeddingPort
 from omniquery.domain.ports.outbound.llm_port import LlmPort
@@ -14,6 +20,8 @@ from omniquery.infrastructure.cache.cached_embedding import CachedEmbeddingPort
 from omniquery.infrastructure.cache.disk_cache import DiskCache
 from omniquery.infrastructure.cache.semantic_cache import SemanticQueryCache
 from omniquery.infrastructure.db.adapter_factory import resolve_db_adapter
+from omniquery.infrastructure.db.index_catalog_adapter import SqlIndexCatalogAdapter
+from omniquery.infrastructure.db.plan_analyzer_adapter import SqlPlanAnalyzerAdapter
 from omniquery.infrastructure.db.sql_profiling_adapter import SqlProfilingAdapter
 from omniquery.infrastructure.governance.cost_guard import BudgetTracker
 from omniquery.infrastructure.governance.pii_policy import PiiPolicy
@@ -22,6 +30,9 @@ from omniquery.infrastructure.llm.llm_factory import resolve_llm_adapter
 from omniquery.infrastructure.llm.memory_factory import resolve_checkpointer
 from omniquery.infrastructure.llm.ollama_embedding_adapter import OllamaEmbeddingAdapter
 from omniquery.infrastructure.observability.tracing import configure_tracing
+from omniquery.infrastructure.optimization.llm_rewriter_adapter import (
+    LlmRewriterAdapter,
+)
 from omniquery.infrastructure.persistence.session_store import PersistenceStore
 
 
@@ -100,6 +111,18 @@ class Container:
             budget=self._budget,
             pii=self._pii,
             semantic_cache=self._semantic_cache,
+        )
+
+    def optimize_use_case(self, connection_url: str) -> QueryOptimizerUseCase:
+        # Plan analyzer + index catalog share the default engine pool, so
+        # the optimizer reuses the same warm connections as the profiler.
+        return OptimizeQueryUseCase(
+            db=self._db(connection_url),
+            plan_analyzer=SqlPlanAnalyzerAdapter(),
+            index_catalog=SqlIndexCatalogAdapter(),
+            rewriter=LlmRewriterAdapter(self._llm),
+            budget=self._budget,
+            pii=self._pii,
         )
 
     def eda_session_graph(self, connection_url: str) -> EdaSessionGraph:
