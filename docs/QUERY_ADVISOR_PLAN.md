@@ -320,6 +320,109 @@ cuando aporta. El grafo (LangGraph, como el EDA actual) es ligero y **paraleliza
 
 ---
 
+## 6.4 FAQ — criterio de selección y validación de la mejora
+
+Respuestas a las cuatro preguntas clave, ancladas a la implementación real
+(`OptimizeQueryUseCase._pick_winner`, `ast_rewrites.py`, `plan_analyzer_adapter.py`).
+
+### ¿Cómo se sabe que la query propuesta es "la mejor"?
+
+**No afirmamos "la mejor" en términos absolutos — afirmamos "la mejor de los candidatos
+generados, medida por el planner de la propia DB".** Distinción importante:
+
+- El espacio de reescrituras posibles es enorme; explorar todo es el trabajo del optimizador
+  de la DB, no el nuestro. Nosotros generamos un conjunto acotado de candidatos
+  (transformaciones AST §6.2 + opcionalmente 1 propuesta LLM) y los sometemos a un **torneo**:
+  cada candidato se EXPLAINa y gana el de menor coste estimado (`best_ratio` en
+  `_pick_winner`).
+- El árbitro es el **planner del motor real conectado**, con sus estadísticas reales
+  (histogramas, cardinalidades, índices presentes). No usamos heurísticas propias de coste —
+  usamos exactamente el mismo estimador que decidirá el plan en producción.
+- Si ningún candidato gana, se devuelve la **query original** + findings. La herramienta
+  prefiere "no tengo nada mejor" antes que una reescritura no justificada
+  (`optimized_sql = original_sql`, `was_rewritten = false`).
+
+### ¿Cómo se elige la optimización? (algoritmo de selección exacto)
+
+Implementado en `_pick_winner` (`optimize_query_use_case.py`):
+
+```
+para cada candidato (orden: AST probados primero, LLM último, cap max_candidates=5):
+    1. sql_guard.assert_read_only(candidato)        → falla ⇒ DESCARTADO
+    2. validate_against_schema(candidato)           → tabla desconocida ⇒ DESCARTADO
+    3. plan_after = EXPLAIN(candidato)
+
+    caso A — hay plan con coste (Postgres, MySQL):
+        ratio = coste_antes / coste_después
+        elegible si ratio ≥ 1.05  (umbral _MIN_IMPROVEMENT)
+        gana el candidato con MAYOR ratio entre los elegibles
+
+    caso B — no hay coste (SQLite, EXPLAIN falló):
+        elegible SOLO si proven_equivalent=True (transformación AST con
+        precondición probada). Candidatos LLM/sqlglot ⇒ DESCARTADOS:
+        sin prueba formal Y sin medición ⇒ no hay base para proponer.
+```
+
+El umbral **1.05× no es decorativo**: las estimaciones del planner tienen jitter; una "mejora"
+del 1-2% es ruido estadístico, no una victoria. Solo proponemos cambio de código al dev
+cuando la diferencia es material.
+
+### ¿Bajo qué condiciones, reglas y buenas prácticas se eligen?
+
+Tres niveles de exigencia, de más a menos estricto:
+
+**Nivel 1 — Corrección semántica (eliminatorio, no negociable).**
+Cada transformación AST lleva una *precondición formal* verificada contra el esquema
+introspectado; si no se prueba, la transformación **se abstiene** (devuelve nada, no "quizás"):
+
+| Transformación | Precondición probada antes de proponer |
+|---|---|
+| `IN → EXISTS` | IN no negado (NOT IN tiene semántica NULL distinta); lado izquierdo columna simple; subquery con 1 proyección, sin LIMIT/OFFSET/GROUP BY/DISTINCT; sin colisión de alias entre scopes. |
+| Eliminación self-subquery | Columna proyectada = **PK de la misma tabla** (cardinalidad no puede cambiar); outer sin joins; subquery sin joins/DISTINCT/GROUP/LIMIT. |
+| Pipeline sqlglot | Sin precondición formal ⇒ marcado `proven_equivalent=False` ⇒ solo puede ganar con mejora medida (caso A). |
+| Propuesta LLM | Nunca probada ⇒ mismas condiciones que sqlglot + re-guard + re-validación de esquema. |
+
+**Nivel 2 — Buenas prácticas codificadas (las 13 reglas).**
+El catálogo de reglas ES la lista de buenas prácticas de la industria, codificada y
+determinista: predicados sargables (`FUNC_ON_COLUMN_IN_WHERE`, `IMPLICIT_CAST`,
+`LEADING_WILDCARD_LIKE`), proyección mínima (`SELECT_STAR`), keyset sobre OFFSET
+(`LARGE_OFFSET`), semi-joins sobre IN-subqueries (`CORRELATED_SUBQUERY`), joins con
+condición (`CARTESIAN_JOIN`), e Hibernate-específicas (`MULTIPLE_BAG_FETCH`,
+`PAGINATION_WITH_FETCH`). Estas reglas generan findings SIEMPRE — incluso cuando no hay
+reescritura, el dev recibe el diagnóstico y la sugerencia.
+
+**Nivel 3 — Principio de división de trabajo con el planner.**
+No reordenamos joins, no elegimos índices físicos, no inyectamos hints: en eso el planner
+con estadísticas reales es estrictamente mejor. Nuestro rol: entregar un AST *equivalente y
+más amable* (formas que los planners optimizan bien) + diagnóstico de lo que el planner no
+puede arreglar (índice ausente, SELECT *, anti-patrones ORM).
+
+### ¿Cómo se sabe que la nueva query mejora el performance en la DB?
+
+**Evidencia primaria — el coste lo dice la DB, no nosotros:** `EXPLAIN` pide al planner del
+motor conectado su estimación de coste y filas para ambas queries. Es el mismo estimador que
+elegirá el plan en producción, alimentado por las estadísticas reales de ESA base de datos
+(tamaños de tabla, histogramas, índices existentes). `improvement_ratio = coste_antes /
+coste_después` viaja en la respuesta junto a ambos planes (`plan_before`, `plan_after`) para
+que el dev audite la evidencia, no solo el veredicto.
+
+**Límites honestos de esa evidencia (y cómo se mitigan):**
+
+| Límite | Mitigación |
+|---|---|
+| EXPLAIN es *estimación*, no medición — el coste real puede divergir (estadísticas desactualizadas, parameter sniffing). | Umbral 1.05× filtra ruido; F4 añade validación por muestreo en réplica no-prod (`EXPLAIN ANALYZE`/ejecución real con `LIMIT` + comparación de hash de filas). |
+| Coste en unidades del planner, no en milisegundos. | Irrelevante para la decisión: comparamos dos queries en el MISMO motor y la MISMA conexión — la unidad se cancela en el ratio. |
+| SQLite no expone costes. | Caso B: solo transformaciones con equivalencia probada (semánticamente seguras por construcción, generalmente neutras-o-mejores); el resto se descarta. |
+| Las estadísticas de dev/test pueden no representar producción. | Decisión abierta §14.2: apuntar EXPLAIN a una réplica de producción (EXPLAIN no ejecuta — solo necesita las estadísticas, no los datos calientes). |
+| Parámetros sin valor real (`:pr` → NULL en el EXPLAIN). | El request acepta `params` con valores de muestra para un plan realista; F4: inferencia de valores típicos desde el profiling. |
+
+**Evidencia futura (F4, eval harness):** dataset de queries lentas reales con métricas
+agregadas — `% casos con coste mejorado`, `equivalence_rate`, `false_rewrite_rate`
+(propuestas peores o no equivalentes, el KPI que debe tender a 0). Eso convierte "confiamos
+en el método" en "medimos el método".
+
+---
+
 ## 7. Traducción HQL/JPQL → SQL (`DialectTranslatorPort`)
 
 1. **Heurística + LLM (MVP, sin JVM)**: el LLM traduce HQL→SQL con el esquema como contexto.
