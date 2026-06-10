@@ -26,6 +26,7 @@ from omniquery.infrastructure.db.sql_profiling_adapter import SqlProfilingAdapte
 from omniquery.infrastructure.governance.cost_guard import BudgetTracker
 from omniquery.infrastructure.governance.pii_policy import PiiPolicy
 from omniquery.infrastructure.graph.schema_linker import SchemaLinker
+from omniquery.infrastructure.hql.llm_hql_translator import LlmHqlTranslatorAdapter
 from omniquery.infrastructure.llm.llm_factory import resolve_llm_adapter
 from omniquery.infrastructure.llm.memory_factory import resolve_checkpointer
 from omniquery.infrastructure.llm.ollama_embedding_adapter import OllamaEmbeddingAdapter
@@ -121,6 +122,7 @@ class Container:
             plan_analyzer=SqlPlanAnalyzerAdapter(),
             index_catalog=SqlIndexCatalogAdapter(),
             rewriter=LlmRewriterAdapter(self._llm),
+            translator=LlmHqlTranslatorAdapter(self._llm),
             budget=self._budget,
             pii=self._pii,
         )

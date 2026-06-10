@@ -10,6 +10,7 @@ the caller provides ``RuleContext.schema`` / ``indexes``.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -311,6 +312,80 @@ def _missing_where_index(root: exp.Expression, ctx: RuleContext) -> list[PerfFin
     return out
 
 
+_NUMERIC_TYPES = re.compile(
+    r"int|float|double|numeric|decimal|real|bigint|smallint|money|number",
+    re.IGNORECASE,
+)
+
+
+def _implicit_cast(root: exp.Expression, ctx: RuleContext) -> list[PerfFinding]:
+    """Numeric column compared against a quoted string literal (or vice
+    versa) forces a runtime cast that disables index usage."""
+    if ctx.schema is None:
+        return []
+
+    alias_map = {
+        t.alias_or_name.lower(): t.name.lower() for t in root.find_all(exp.Table)
+    }
+
+    def _column_is_numeric(col: exp.Column) -> bool | None:
+        table_name = alias_map.get(col.table.lower()) if col.table else None
+        if table_name is None:
+            if len(set(alias_map.values())) == 1:
+                table_name = next(iter(alias_map.values()))
+            else:
+                return None
+        schema_table = ctx.schema.get_table(table_name) if ctx.schema else None
+        column = schema_table.get_column(col.name) if schema_table else None
+        if column is None:
+            return None
+        return bool(_NUMERIC_TYPES.search(column.sql_type or ""))
+
+    out = []
+    for pred in root.find_all(exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE):
+        col = pred.this if isinstance(pred.this, exp.Column) else (
+            pred.expression if isinstance(pred.expression, exp.Column) else None
+        )
+        lit = pred.expression if isinstance(pred.expression, exp.Literal) else (
+            pred.this if isinstance(pred.this, exp.Literal) else None
+        )
+        if col is None or lit is None or not lit.is_string:
+            continue
+        if _column_is_numeric(col):
+            out.append(
+                PerfFinding(
+                    rule_id="IMPLICIT_CAST",
+                    severity=FindingSeverity.WARN,
+                    message=f"Numeric column {col.sql()} compared to string "
+                    f"literal {lit.sql()} — implicit cast blocks the index.",
+                    suggestion="Use an unquoted numeric literal (or align "
+                    "the bind parameter's type).",
+                )
+            )
+    return out
+
+
+def _distinct_as_fix(root: exp.Expression, _: RuleContext) -> list[PerfFinding]:
+    """SELECT DISTINCT combined with joins usually papers over a join
+    that multiplies rows — fixing the join beats deduplicating after."""
+    out = []
+    for select in root.find_all(exp.Select):
+        if select.args.get("distinct") and select.args.get("joins"):
+            out.append(
+                PerfFinding(
+                    rule_id="DISTINCT_AS_FIX",
+                    severity=FindingSeverity.INFO,
+                    message="SELECT DISTINCT over a join — possible row "
+                    "multiplication being masked.",
+                    suggestion="Check the join cardinality; an EXISTS or a "
+                    "pre-aggregated subquery may remove the need for "
+                    "DISTINCT.",
+                )
+            )
+            break
+    return out
+
+
 _RULES: tuple[Callable[[exp.Expression, RuleContext], list[PerfFinding]], ...] = (
     _select_star,
     _leading_wildcard_like,
@@ -321,4 +396,46 @@ _RULES: tuple[Callable[[exp.Expression, RuleContext], list[PerfFinding]], ...] =
     _order_by_without_limit,
     _in_large_list,
     _missing_where_index,
+    _implicit_cast,
+    _distinct_as_fix,
 )
+
+
+# ---------------------------------------------------------------------------
+# HQL/JPQL text rules — run on the ORIGINAL query before translation,
+# because the Hibernate-specific constructs disappear in the SQL form.
+# ---------------------------------------------------------------------------
+
+_JOIN_FETCH = re.compile(r"\bJOIN\s+FETCH\b", re.IGNORECASE)
+
+
+def analyze_hql(query: str) -> list[PerfFinding]:
+    """Static checks over the raw HQL/JPQL text (no parsing required)."""
+    findings: list[PerfFinding] = []
+
+    fetch_count = len(_JOIN_FETCH.findall(query))
+    if fetch_count >= 2:
+        findings.append(
+            PerfFinding(
+                rule_id="MULTIPLE_BAG_FETCH",
+                severity=FindingSeverity.CRITICAL,
+                message=f"{fetch_count}× JOIN FETCH in one query — risks "
+                "MultipleBagFetchException and a cartesian product of "
+                "the collections.",
+                suggestion="Split into separate queries per collection or "
+                "switch one collection to a Set/@OrderColumn.",
+            )
+        )
+    if fetch_count >= 1:
+        findings.append(
+            PerfFinding(
+                rule_id="PAGINATION_WITH_FETCH",
+                severity=FindingSeverity.INFO,
+                message="JOIN FETCH of a collection: if this query is "
+                "paginated (setMaxResults/Pageable), Hibernate paginates "
+                "IN MEMORY after fetching everything.",
+                suggestion="Paginate over ids first, then fetch the "
+                "collections for that page.",
+            )
+        )
+    return findings

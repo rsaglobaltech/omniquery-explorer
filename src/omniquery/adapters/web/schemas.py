@@ -40,3 +40,49 @@ class HealthResponse(BaseModel):
     environment: str
     llm_provider: str
     llm_model: str
+
+
+class OptimizeRequest(BaseModel):
+    """Query-optimization request (developer assistant / OmniTune plugin).
+
+    Exactly one of ``profile_id`` or ``connection_url`` must identify the
+    target database. IDE clients should always send ``profile_id`` so no
+    credentials ever leave the backend (see PROFILES_MAP).
+    """
+
+    query: str = Field(min_length=1, max_length=20_000)
+    language: str = Field(
+        default="sql", pattern="^(sql|hql|jpql|spring_data)$"
+    )
+    profile_id: str | None = Field(default=None, max_length=128)
+    connection_url: SecretStr | None = None
+    params: dict[str, Any] | None = None
+    goal: str | None = Field(default=None, max_length=500)
+
+
+class FindingModel(BaseModel):
+    rule_id: str
+    severity: str
+    message: str
+    suggestion: str = ""
+
+
+class PlanModel(BaseModel):
+    total_cost: float
+    estimated_rows: int
+    operations: list[str]
+    warnings: list[str]
+
+
+class OptimizeResponse(BaseModel):
+    original_sql: str
+    optimized_sql: str
+    was_rewritten: bool
+    applied_rule: str | None = None
+    equivalence_checked: bool
+    improvement_ratio: float | None = None
+    findings: list[FindingModel]
+    plan_before: PlanModel | None = None
+    plan_after: PlanModel | None = None
+    recommended_indexes: list[str]
+    explanation_markdown: str = ""

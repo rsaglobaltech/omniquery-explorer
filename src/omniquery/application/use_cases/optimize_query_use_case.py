@@ -16,6 +16,9 @@ from omniquery.domain.ports.inbound.query_optimizer_use_case import (
     QueryOptimizerUseCase,
 )
 from omniquery.domain.ports.outbound.database_port import DatabasePort
+from omniquery.domain.ports.outbound.dialect_translator_port import (
+    DialectTranslatorPort,
+)
 from omniquery.domain.ports.outbound.index_catalog_port import IndexCatalogPort
 from omniquery.domain.ports.outbound.plan_analyzer_port import PlanAnalyzerPort
 from omniquery.domain.ports.outbound.query_rewriter_port import (
@@ -26,6 +29,7 @@ from omniquery.infrastructure.db import sql_guard
 from omniquery.infrastructure.governance.cost_guard import BudgetExceeded, BudgetTracker
 from omniquery.infrastructure.governance.pii_policy import PiiPolicy
 from omniquery.infrastructure.optimization import antipattern_rules, ast_rewrites
+from omniquery.infrastructure.optimization.query_extractor import extract_query_text
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,7 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
         plan_analyzer: PlanAnalyzerPort,
         index_catalog: IndexCatalogPort,
         rewriter: QueryRewriterPort | None = None,
+        translator: DialectTranslatorPort | None = None,
         budget: BudgetTracker | None = None,
         pii: PiiPolicy | None = None,
     ) -> None:
@@ -57,6 +62,8 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
         self._index_catalog = index_catalog
         # Optional: without a rewriter the use case is fully deterministic.
         self._rewriter = rewriter
+        # Optional: without a translator only language=sql is accepted.
+        self._translator = translator
         self._budget = budget
         self._pii = pii
 
@@ -64,11 +71,20 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
         result = OptimizationResult(original_query=request.original_query)
 
         try:
-            if request.language != QueryLanguage.SQL:
-                # HQL/JPQL translation lands in phase 2 (DialectTranslatorPort).
+            if request.language == QueryLanguage.SPRING_DATA:
+                # Derived-method-name parsing is phase 4 territory.
                 result.error = (
-                    f"Language {request.language.value!r} not supported yet; "
-                    "phase 1 accepts native SQL only."
+                    "Language 'spring_data' not supported yet; pass the "
+                    "generated HQL or native SQL instead."
+                )
+                return result
+            if (
+                request.language != QueryLanguage.SQL
+                and self._translator is None
+            ):
+                result.error = (
+                    f"Language {request.language.value!r} requires a dialect "
+                    "translator and none is configured."
                 )
                 return result
 
@@ -79,13 +95,35 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
                     result.error = str(bx)
                     return result
 
-            sql = request.original_query.strip().rstrip(";")
+            # Step 0 — normalize: strip @Query wrappers, Java string
+            # concatenation, escapes and ?N positional params. Plain SQL
+            # passes through unchanged.
+            query_text = extract_query_text(request.original_query)
+
+            schema = await self._db.get_schema(request.connection_url)
+            engine = schema.engine
+
+            # Step 0b — HQL/JPQL: Hibernate-specific findings live in the
+            # source text (JOIN FETCH disappears in SQL), then translate.
+            if request.language in (QueryLanguage.HQL, QueryLanguage.JPQL):
+                result.findings.extend(
+                    antipattern_rules.analyze_hql(query_text)
+                )
+                assert self._translator is not None  # guarded above
+                llm_schema = (
+                    self._pii.redact_schema(schema) if self._pii else schema
+                )
+                sql = await self._translator.to_sql(
+                    query_text, request.language, llm_schema
+                )
+            else:
+                sql = query_text
+
+            sql = sql.strip().rstrip(";")
             result.original_sql = sql
             result.optimized_sql = sql  # default: no rewrite found
 
             # Step 1 — input guard: single read-only SELECT or bust.
-            schema = await self._db.get_schema(request.connection_url)
-            engine = schema.engine
             sql_guard.assert_read_only(sql, engine)
 
             # Step 2 — context. Schema is already introspected; indexes and
@@ -117,7 +155,8 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
                     )
                     for warning in plan_before.warnings
                 )
-            result.findings = findings
+            # extend, not assign — HQL findings may already be present.
+            result.findings.extend(findings)
             result.recommended_indexes = [
                 f.suggestion
                 for f in findings

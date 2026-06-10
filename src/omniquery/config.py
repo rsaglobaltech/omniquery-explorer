@@ -189,6 +189,39 @@ class PiiSettings(BaseSettings):
     mask_value: str = "***"
 
 
+class ProfilesSettings(BaseSettings):
+    """Named connection profiles for the optimizer API.
+
+    Lets external clients (IDE plugin) reference a database by id instead
+    of shipping credentials: ``PROFILES_MAP="main=postgresql+asyncpg://...;
+    reports=mysql+aiomysql://..."`` — ``;``-separated ``id=url`` pairs
+    (URLs contain ``,`` and ``:`` so comma is not a safe separator).
+    """
+
+    model_config = SettingsConfigDict(env_prefix="PROFILES_", extra="ignore")
+
+    map: str = ""
+
+    def resolve(self, profile_id: str) -> str | None:
+        """Return the connection URL for ``profile_id``, or None if unknown."""
+        for pair in self.map.split(";"):
+            pair = pair.strip()
+            if not pair or "=" not in pair:
+                continue
+            key, _, url = pair.partition("=")
+            if key.strip() == profile_id:
+                return url.strip()
+        return None
+
+    @property
+    def profile_ids(self) -> list[str]:
+        return [
+            p.partition("=")[0].strip()
+            for p in self.map.split(";")
+            if "=" in p
+        ]
+
+
 class ObservabilitySettings(BaseSettings):
     """Logging and tracing configuration."""
 
@@ -220,6 +253,7 @@ class Settings(BaseSettings):
     cost: CostGuardSettings = Field(default_factory=CostGuardSettings)
     pii: PiiSettings = Field(default_factory=PiiSettings)
     web: WebSettings = Field(default_factory=WebSettings)
+    profiles: ProfilesSettings = Field(default_factory=ProfilesSettings)
 
 
 @lru_cache(maxsize=1)

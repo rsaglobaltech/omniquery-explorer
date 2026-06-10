@@ -172,3 +172,86 @@ class TestParseError:
         findings = analyze("THIS IS (NOT < SQL")
         assert [f.rule_id for f in findings] == ["PARSE_ERROR"]
         assert findings[0].severity == FindingSeverity.INFO
+
+
+class TestImplicitCast:
+    @staticmethod
+    def _schema():
+        from omniquery.domain.entities.column import Column
+        from omniquery.domain.entities.database_schema import (
+            DatabaseSchema,
+            EngineType,
+        )
+        from omniquery.domain.entities.table import Table
+
+        return DatabaseSchema(
+            engine=EngineType.POSTGRESQL,
+            tables=[
+                Table(
+                    name="orders",
+                    columns=[
+                        Column(name="id", sql_type="BIGINT", is_primary_key=True),
+                        Column(name="status", sql_type="VARCHAR(20)"),
+                    ],
+                )
+            ],
+        )
+
+    def test_flags_numeric_column_vs_string_literal(self):
+        ctx = RuleContext(schema=self._schema())
+        ids = _rule_ids("SELECT id FROM orders WHERE id = '42'", context=ctx)
+        assert "IMPLICIT_CAST" in ids
+
+    def test_allows_matching_types(self):
+        ctx = RuleContext(schema=self._schema())
+        ids = _rule_ids("SELECT id FROM orders WHERE id = 42", context=ctx)
+        assert "IMPLICIT_CAST" not in ids
+        ids = _rule_ids(
+            "SELECT id FROM orders WHERE status = 'paid'", context=ctx
+        )
+        assert "IMPLICIT_CAST" not in ids
+
+
+class TestDistinctAsFix:
+    def test_flags_distinct_over_join(self):
+        ids = _rule_ids(
+            "SELECT DISTINCT o.id FROM orders o JOIN items i ON i.order_id = o.id"
+        )
+        assert "DISTINCT_AS_FIX" in ids
+
+    def test_allows_distinct_single_table(self):
+        ids = _rule_ids("SELECT DISTINCT status FROM orders")
+        assert "DISTINCT_AS_FIX" not in ids
+
+
+class TestHqlRules:
+    def test_multiple_join_fetch_critical(self):
+        from omniquery.infrastructure.optimization.antipattern_rules import (
+            analyze_hql,
+        )
+
+        hql = (
+            "SELECT o FROM Order o "
+            "JOIN FETCH o.items JOIN FETCH o.payments"
+        )
+        findings = analyze_hql(hql)
+        ids = {f.rule_id for f in findings}
+        assert "MULTIPLE_BAG_FETCH" in ids
+        assert "PAGINATION_WITH_FETCH" in ids
+
+    def test_single_fetch_only_pagination_info(self):
+        from omniquery.infrastructure.optimization.antipattern_rules import (
+            analyze_hql,
+        )
+
+        findings = analyze_hql("SELECT o FROM Order o JOIN FETCH o.items")
+        ids = {f.rule_id for f in findings}
+        assert "MULTIPLE_BAG_FETCH" not in ids
+        assert "PAGINATION_WITH_FETCH" in ids
+
+    def test_no_fetch_no_findings(self):
+        from omniquery.infrastructure.optimization.antipattern_rules import (
+            analyze_hql,
+        )
+
+        assert analyze_hql("SELECT o FROM Order o WHERE o.total > 10") == []

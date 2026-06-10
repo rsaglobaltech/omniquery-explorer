@@ -31,7 +31,11 @@ from omniquery.adapters.web.schemas import (
     AskRequest,
     AskResponse,
     ExploreRequest,
+    FindingModel,
     HealthResponse,
+    OptimizeRequest,
+    OptimizeResponse,
+    PlanModel,
     SchemaRequest,
 )
 from omniquery.adapters.web.security import ApiKeyDep
@@ -184,6 +188,157 @@ async def ask_stream(req: AskRequest) -> StreamingResponse:
         )
         yield _sse("report", {"markdown": result.report})
         yield _sse("done", {"row_count": result.row_count})
+
+    return StreamingResponse(_producer(), media_type="text/event-stream")
+
+
+def _resolve_optimize_url(req: OptimizeRequest) -> str:
+    """profile_id wins over connection_url; unknown profile is a 400."""
+    if req.profile_id:
+        url = get_settings().profiles.resolve(req.profile_id)
+        if url is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown profile_id {req.profile_id!r}. "
+                "Configure it via PROFILES_MAP.",
+            )
+        return url
+    if req.connection_url is not None:
+        return req.connection_url.get_secret_value()
+    raise HTTPException(
+        status_code=400, detail="Provide profile_id or connection_url."
+    )
+
+
+def _optimize_request_of(req: OptimizeRequest, url: str):
+    from omniquery.domain.entities.optimization import (
+        OptimizationRequest,
+        QueryLanguage,
+    )
+
+    return OptimizationRequest(
+        original_query=req.query,
+        language=QueryLanguage(req.language),
+        connection_url=url,
+        params=req.params,
+        goal=req.goal,
+    )
+
+
+def _optimize_response_of(result) -> OptimizeResponse:
+    def _plan(p) -> PlanModel | None:
+        if p is None:
+            return None
+        return PlanModel(
+            total_cost=p.total_cost,
+            estimated_rows=p.estimated_rows,
+            operations=list(p.operations),
+            warnings=list(p.warnings),
+        )
+
+    return OptimizeResponse(
+        original_sql=result.original_sql,
+        optimized_sql=result.optimized_sql,
+        was_rewritten=result.was_rewritten,
+        applied_rule=result.applied_rule,
+        equivalence_checked=result.equivalence_checked,
+        improvement_ratio=result.improvement_ratio,
+        findings=[
+            FindingModel(
+                rule_id=f.rule_id,
+                severity=f.severity.value,
+                message=f.message,
+                suggestion=f.suggestion,
+            )
+            for f in result.findings
+        ],
+        plan_before=_plan(result.plan_before),
+        plan_after=_plan(result.plan_after),
+        recommended_indexes=result.recommended_indexes,
+        explanation_markdown=result.explanation_markdown,
+    )
+
+
+@app.post("/optimize", response_model=OptimizeResponse, dependencies=[ApiKeyDep])
+async def optimize(req: OptimizeRequest) -> OptimizeResponse:
+    """Analyse and rewrite a developer query (never executes it)."""
+    url = _resolve_optimize_url(req)
+    use_case = get_container().optimize_use_case(url)
+    result = await use_case.optimize(_optimize_request_of(req, url))
+    if result.error:
+        raise HTTPException(status_code=400, detail=result.error)
+    return _optimize_response_of(result)
+
+
+@app.post("/optimize/stream", dependencies=[ApiKeyDep])
+async def optimize_stream(req: OptimizeRequest) -> StreamingResponse:
+    """Same as /optimize, delivered as SSE for progressive IDE display.
+
+    Events: ``started`` → ``findings`` → ``optimized`` → ``plans`` →
+    ``done`` (or ``error``). Phase 2 emits them from the finished result;
+    truly incremental emission arrives with the LangGraph pipeline.
+    """
+    url = _resolve_optimize_url(req)
+    use_case = get_container().optimize_use_case(url)
+
+    async def _producer() -> AsyncGenerator[str, None]:
+        task: asyncio.Task = asyncio.create_task(
+            use_case.optimize(_optimize_request_of(req, url))
+        )
+        yield _sse("started", {"language": req.language})
+        try:
+            result = await task
+        except asyncio.CancelledError:
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001
+                pass
+            logger.info("optimize_stream cancelled by client")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("optimize_stream failed")
+            yield _sse("error", {"message": str(exc)})
+            return
+
+        if result.error:
+            yield _sse("error", {"message": result.error})
+            return
+
+        payload = _optimize_response_of(result)
+        yield _sse(
+            "findings",
+            {"findings": [f.model_dump() for f in payload.findings]},
+        )
+        yield _sse(
+            "optimized",
+            {
+                "original_sql": payload.original_sql,
+                "optimized_sql": payload.optimized_sql,
+                "was_rewritten": payload.was_rewritten,
+                "applied_rule": payload.applied_rule,
+                "equivalence_checked": payload.equivalence_checked,
+            },
+        )
+        yield _sse(
+            "plans",
+            {
+                "plan_before": payload.plan_before.model_dump()
+                if payload.plan_before
+                else None,
+                "plan_after": payload.plan_after.model_dump()
+                if payload.plan_after
+                else None,
+                "improvement_ratio": payload.improvement_ratio,
+            },
+        )
+        yield _sse(
+            "done",
+            {
+                "recommended_indexes": payload.recommended_indexes,
+                "explanation_markdown": payload.explanation_markdown,
+            },
+        )
 
     return StreamingResponse(_producer(), media_type="text/event-stream")
 

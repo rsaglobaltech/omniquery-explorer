@@ -202,29 +202,36 @@ def optimize(
         None, "--file", "-f", help="Read the query from a file instead."
     ),
     url: str | None = typer.Option(None, "--url", "-u", help="SQLAlchemy async connection URL."),
+    lang: str = typer.Option(
+        "sql", "--lang", help="Query language: sql | hql | jpql."
+    ),
     goal: str | None = typer.Option(
         None, "--goal", "-g", help="Optimization goal hint passed to the rewriter."
     ),
 ) -> None:
     """
-    Analyse and rewrite a SQL query for performance (developer assistant).
+    Analyse and rewrite a SQL/HQL/JPQL query for performance (developer assistant).
 
     Detects anti-patterns, compares EXPLAIN plans before/after, and proposes
-    an equivalent but faster statement. The query is never executed.
+    an equivalent but faster statement. The query is never executed. Java
+    @Query annotations with string concatenation are accepted as-is.
 
     Examples:\n
         omniquery optimize "SELECT * FROM orders WHERE id IN (SELECT id FROM orders WHERE status = 'x')"\n
-        omniquery optimize --file slow_query.sql --goal "reduce p99 latency"
+        omniquery optimize --file slow_query.hql --lang hql\n
+        omniquery optimize --file repo_snippet.java --lang hql --goal "reduce p99 latency"
     """
+    if lang.lower() not in {"sql", "hql", "jpql"}:
+        raise typer.BadParameter(f"--lang must be sql, hql or jpql (got {lang!r})")
     if query is None and file is None:
-        print_error("Provide the SQL inline or via --file.")
+        print_error("Provide the query inline or via --file.")
         raise typer.Exit(code=1)
     if file is not None:
         from pathlib import Path
 
         query = Path(file).read_text(encoding="utf-8")
     connection_url = _require_url(url)
-    asyncio.run(_run_optimize(query or "", connection_url, goal))
+    asyncio.run(_run_optimize(query or "", connection_url, lang.lower(), goal))
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +280,7 @@ async def _run_ask(
 
 
 async def _run_optimize(
-    query: str, connection_url: str, goal: str | None
+    query: str, connection_url: str, lang: str, goal: str | None
 ) -> None:
     from omniquery.domain.entities.optimization import (
         OptimizationRequest,
@@ -285,7 +292,7 @@ async def _run_optimize(
     use_case = container.optimize_use_case(connection_url)
     request = OptimizationRequest(
         original_query=query,
-        language=QueryLanguage.SQL,
+        language=QueryLanguage(lang),
         connection_url=connection_url,
         goal=goal,
     )
