@@ -1,0 +1,354 @@
+{
+  "info": {
+    "name": "OmniQuery Explorer API",
+    "description": "Colección completa: health, perfiles de conexión, optimizador OmniTune (SQL/@Query/HQL/spring_data), SSE y pipeline EDA.\n\nSeleccionar el environment 'OmniQuery docker-local'. Las connection_url de /ask, /explore y /schema las resuelve EL BACKEND: con el stack docker deben apuntar a los hostnames de la red compose (postgres:5432), no a localhost.\n\nSeed de la tabla de prueba:\n\ndocker exec omniquery-postgres-local psql -U admin -d omniquery_local -c \"CREATE TABLE IF NOT EXISTS entity (id SERIAL PRIMARY KEY, pr TEXT); CREATE INDEX IF NOT EXISTS idx_entity_pr ON entity (pr); INSERT INTO entity (pr) SELECT 'p' || g FROM generate_series(1, 5000) g; ANALYZE entity;\"",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      { "key": "key", "value": "X-API-Key", "type": "string" },
+      { "key": "value", "value": "{{apiKey}}", "type": "string" },
+      { "key": "in", "value": "header", "type": "string" }
+    ]
+  },
+  "item": [
+    {
+      "name": "Health & Profiles",
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "url": { "raw": "{{baseUrl}}/health", "host": ["{{baseUrl}}"], "path": ["health"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 ok', () => pm.response.to.have.status(200));",
+                  "pm.test('status ok', () => pm.expect(pm.response.json().status).to.eql('ok'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List profiles",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{baseUrl}}/profiles", "host": ["{{baseUrl}}"], "path": ["profiles"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 ok', () => pm.response.to.have.status(200));",
+                  "pm.test('at least one profile', () => pm.expect(pm.response.json().profiles.length).to.be.at.least(1));",
+                  "pm.test('no credentials leaked', () => pm.expect(pm.response.text()).to.not.include('://'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check profile (Postgres)",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/profiles/{{pgProfile}}/check",
+              "host": ["{{baseUrl}}"],
+              "path": ["profiles", "{{pgProfile}}", "check"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 ok', () => pm.response.to.have.status(200));",
+                  "pm.test('db reachable', () => pm.expect(pm.response.json().ok).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check profile (MySQL)",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/profiles/{{mysqlProfile}}/check",
+              "host": ["{{baseUrl}}"],
+              "path": ["profiles", "{{mysqlProfile}}", "check"]
+            }
+          }
+        },
+        {
+          "name": "Check unknown profile → 404",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/profiles/no-existe/check",
+              "host": ["{{baseUrl}}"],
+              "path": ["profiles", "no-existe", "check"]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('404', () => pm.response.to.have.status(404));"]
+              }
+            }
+          ]
+        },
+        {
+          "name": "No API key → 401",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "url": { "raw": "{{baseUrl}}/profiles", "host": ["{{baseUrl}}"], "path": ["profiles"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('401', () => pm.response.to.have.status(401));"]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Optimize (OmniTune)",
+      "item": [
+        {
+          "name": "SQL — redundant self-subquery (fast path, no LLM)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"SELECT * FROM entity b WHERE b.id IN (SELECT a.id FROM entity a WHERE a.pr = :pr)\",\n  \"language\": \"sql\",\n  \"profile_id\": \"{{pgProfile}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 ok', () => pm.response.to.have.status(200));",
+                  "const body = pm.response.json();",
+                  "pm.test('rewritten', () => pm.expect(body.was_rewritten).to.be.true);",
+                  "pm.test('rule REDUNDANT_SELF_SUBQUERY', () => pm.expect(body.applied_rule).to.eql('REDUNDANT_SELF_SUBQUERY'));",
+                  "pm.test('equivalence proven', () => pm.expect(body.equivalence_checked).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Raw Java @Query (concatenation extractor, ?1 → :p1)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"@Query(\\\"SELECT * FROM entity b where b.id in ( \\\\n\\\" + \\\"  SELECT a.id \\\\n\\\" + \\\"  FROM entity a \\\\n\\\" + \\\"  WHERE a.pr = ?1 \\\\n\\\" + \\\")\\\")\",\n  \"language\": \"sql\",\n  \"profile_id\": \"{{pgProfile}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 ok', () => pm.response.to.have.status(200));",
+                  "pm.test('rewritten', () => pm.expect(pm.response.json().was_rewritten).to.be.true);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "HQL (LLM translation; needs ollama model)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"SELECT b FROM entity b WHERE b.id IN (SELECT a.id FROM entity a WHERE a.pr = :pr)\",\n  \"language\": \"hql\",\n  \"profile_id\": \"{{pgProfile}}\",\n  \"goal\": \"reduce latency\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          }
+        },
+        {
+          "name": "Spring Data derived method (Entity#findBy…)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"Entity#findTop5ByPrOrderByIdDesc\",\n  \"language\": \"spring_data\",\n  \"profile_id\": \"{{pgProfile}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          }
+        },
+        {
+          "name": "Direct connection_url (server-to-server)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"SELECT id FROM entity WHERE pr = :pr\",\n  \"language\": \"sql\",\n  \"connection_url\": \"{{pgUrl}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          }
+        },
+        {
+          "name": "DML rejected by sql_guard → 400",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"DELETE FROM entity WHERE pr = 'x'\",\n  \"language\": \"sql\",\n  \"profile_id\": \"{{pgProfile}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('400', () => pm.response.to.have.status(400));"]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unknown profile → 400",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"SELECT 1\",\n  \"language\": \"sql\",\n  \"profile_id\": \"no-existe\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/optimize", "host": ["{{baseUrl}}"], "path": ["optimize"] }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": ["pm.test('400', () => pm.response.to.have.status(400));"]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Optimize STREAM (SSE)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Accept", "value": "text/event-stream" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"SELECT * FROM entity b WHERE b.id IN (SELECT a.id FROM entity a WHERE a.pr = :pr)\",\n  \"language\": \"sql\",\n  \"profile_id\": \"{{pgProfile}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/optimize/stream",
+              "host": ["{{baseUrl}}"],
+              "path": ["optimize", "stream"]
+            },
+            "description": "Eventos: started → findings → optimized → plans → done. Postman muestra el cuerpo completo al cerrar el stream."
+          }
+        }
+      ]
+    },
+    {
+      "name": "EDA",
+      "item": [
+        {
+          "name": "Ask (natural language → SQL → report)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"question\": \"¿Cuántas filas tiene la tabla entity?\",\n  \"connection_url\": \"{{pgUrl}}\",\n  \"max_rows\": 100\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/ask", "host": ["{{baseUrl}}"], "path": ["ask"] }
+          }
+        },
+        {
+          "name": "Ask STREAM (SSE)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Accept", "value": "text/event-stream" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"question\": \"¿Cuántas filas tiene la tabla entity?\",\n  \"connection_url\": \"{{pgUrl}}\",\n  \"max_rows\": 100,\n  \"thread_id\": \"postman-demo\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/ask/stream",
+              "host": ["{{baseUrl}}"],
+              "path": ["ask", "stream"]
+            }
+          }
+        },
+        {
+          "name": "Explore (schema + profiling + proposed questions)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"connection_url\": \"{{pgUrl}}\",\n  \"max_rows\": 100\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/explore", "host": ["{{baseUrl}}"], "path": ["explore"] }
+          }
+        },
+        {
+          "name": "Schema (introspection only)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"connection_url\": \"{{pgUrl}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/schema", "host": ["{{baseUrl}}"], "path": ["schema"] }
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8000" },
+    { "key": "apiKey", "value": "dev-key" },
+    { "key": "pgProfile", "value": "local-pg" },
+    { "key": "mysqlProfile", "value": "local-mysql" },
+    { "key": "pgUrl", "value": "postgresql+asyncpg://admin:Server2026@postgres:5432/omniquery_local" }
+  ]
+}
