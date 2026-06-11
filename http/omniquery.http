@@ -1,0 +1,241 @@
+# OmniQuery Explorer — colección completa de requests HTTP.
+#
+# Uso (IntelliJ/PyCharm HTTP Client): elegir el entorno "docker-local"
+# (definido en http-client.env.json) y ejecutar cada request con ▶.
+#
+# Notas:
+# - Las connection_url de /ask, /explore y /schema las usa EL BACKEND:
+#   con el stack docker deben apuntar a los hostnames de la red compose
+#   (postgres:5432, mysql:3306), no a localhost.
+# - /optimize con profile_id es la ruta recomendada (cero credenciales
+#   en el cliente). Los perfiles salen de PROFILES_MAP.
+# - Swagger UI: {{baseUrl}}/docs (botón Authorize con la API key).
+
+### 1. Health — liveness + snapshot de config (sin API key)
+GET {{baseUrl}}/health
+
+> {%
+client.test("health ok", function() {
+  client.assert(response.status === 200, "status " + response.status);
+  client.assert(response.body.status === "ok");
+});
+%}
+
+### 2. Perfiles configurados (id + dialecto, nunca la URL)
+GET {{baseUrl}}/profiles
+X-API-Key: {{apiKey}}
+
+> {%
+client.test("profiles listed", function() {
+  client.assert(response.status === 200);
+  client.assert(response.body.profiles.length >= 1, "no profiles");
+});
+%}
+
+### 3. Ping de conectividad del perfil Postgres (SELECT 1 server-side)
+GET {{baseUrl}}/profiles/{{pgProfile}}/check
+X-API-Key: {{apiKey}}
+
+> {%
+client.test("pg reachable", function() {
+  client.assert(response.status === 200);
+  client.assert(response.body.ok === true, "probe failed: " + response.body.error);
+});
+%}
+
+### 4. Ping del perfil MySQL
+GET {{baseUrl}}/profiles/{{mysqlProfile}}/check
+X-API-Key: {{apiKey}}
+
+### 5. Perfil desconocido → 404
+GET {{baseUrl}}/profiles/no-existe/check
+X-API-Key: {{apiKey}}
+
+> {%
+client.test("unknown profile is 404", function() {
+  client.assert(response.status === 404);
+});
+%}
+
+### 6. Sin API key → 401
+GET {{baseUrl}}/profiles
+
+> {%
+client.test("auth enforced", function() {
+  client.assert(response.status === 401);
+});
+%}
+
+### 7. OPTIMIZE — SQL nativo, ejemplo §6.1 del plan (ruta rápida sin LLM)
+# Espera: REDUNDANT_SELF_SUBQUERY, equivalence_checked=true,
+# finding SELECT_STAR. Requiere la tabla `entity` en local-pg
+# (ver seed al final del fichero).
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "SELECT * FROM entity b WHERE b.id IN (SELECT a.id FROM entity a WHERE a.pr = :pr)",
+  "language": "sql",
+  "profile_id": "{{pgProfile}}"
+}
+
+> {%
+client.test("self-subquery collapsed", function() {
+  client.assert(response.status === 200);
+  client.assert(response.body.was_rewritten === true, "not rewritten");
+  client.assert(response.body.applied_rule === "REDUNDANT_SELF_SUBQUERY");
+  client.assert(response.body.equivalence_checked === true);
+});
+%}
+
+### 8. OPTIMIZE — query Java @Query cruda (extractor de concatenación)
+# El backend desconcatena el literal Java, unescapa y normaliza ?N → :pN.
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "@Query(\"SELECT * FROM entity b where b.id in ( \\n\" + \"  SELECT a.id \\n\" + \"  FROM entity a \\n\" + \"  WHERE a.pr = ?1 \\n\" + \")\")",
+  "language": "sql",
+  "profile_id": "{{pgProfile}}"
+}
+
+### 9. OPTIMIZE — HQL (traducción vía LLM; requiere modelo en ollama)
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "SELECT b FROM entity b WHERE b.id IN (SELECT a.id FROM entity a WHERE a.pr = :pr)",
+  "language": "hql",
+  "profile_id": "{{pgProfile}}",
+  "goal": "reduce latency"
+}
+
+### 10. OPTIMIZE — Spring Data derived method (Entity#metodo)
+# Parser determinista → HQL → traducción LLM → pipeline normal.
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "Entity#findTop5ByPrOrderByIdDesc",
+  "language": "spring_data",
+  "profile_id": "{{pgProfile}}"
+}
+
+### 11. OPTIMIZE — con connection_url directa (sin perfil; uso server-to-server)
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "SELECT id FROM entity WHERE pr = :pr",
+  "language": "sql",
+  "connection_url": "{{pgUrl}}"
+}
+
+### 12. OPTIMIZE — DML rechazado por sql_guard → 400
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "DELETE FROM entity WHERE pr = 'x'",
+  "language": "sql",
+  "profile_id": "{{pgProfile}}"
+}
+
+> {%
+client.test("DML rejected", function() {
+  client.assert(response.status === 400);
+});
+%}
+
+### 13. OPTIMIZE — perfil desconocido → 400
+POST {{baseUrl}}/optimize
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "query": "SELECT 1",
+  "language": "sql",
+  "profile_id": "no-existe"
+}
+
+> {%
+client.test("unknown profile is 400", function() {
+  client.assert(response.status === 400);
+});
+%}
+
+### 14. OPTIMIZE STREAM — SSE (eventos: started → findings → optimized → plans → done)
+# El cliente HTTP de IntelliJ muestra los eventos según llegan.
+POST {{baseUrl}}/optimize/stream
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "query": "SELECT * FROM entity b WHERE b.id IN (SELECT a.id FROM entity a WHERE a.pr = :pr)",
+  "language": "sql",
+  "profile_id": "{{pgProfile}}"
+}
+
+### 15. ASK — pregunta EDA en lenguaje natural (pipeline completo con LLM)
+POST {{baseUrl}}/ask
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "question": "¿Cuántas filas tiene la tabla entity?",
+  "connection_url": "{{pgUrl}}",
+  "max_rows": 100
+}
+
+### 16. ASK STREAM — SSE (started → sql → rows → report → done)
+POST {{baseUrl}}/ask/stream
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "question": "¿Cuántas filas tiene la tabla entity?",
+  "connection_url": "{{pgUrl}}",
+  "max_rows": 100,
+  "thread_id": "http-client-demo"
+}
+
+### 17. EXPLORE — esquema + profiling + preguntas propuestas
+POST {{baseUrl}}/explore
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "connection_url": "{{pgUrl}}",
+  "max_rows": 100
+}
+
+### 18. SCHEMA — introspección pura
+POST {{baseUrl}}/schema
+X-API-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "connection_url": "{{pgUrl}}"
+}
+
+###
+# ──────────────────────────────────────────────────────────────────
+# Seed de la tabla de prueba en el Postgres dockerizado (terminal):
+#
+#   docker exec omniquery-postgres-local psql -U admin -d omniquery_local -c "
+#     CREATE TABLE IF NOT EXISTS entity (id SERIAL PRIMARY KEY, pr TEXT);
+#     CREATE INDEX IF NOT EXISTS idx_entity_pr ON entity (pr);
+#     INSERT INTO entity (pr) SELECT 'p' || g FROM generate_series(1, 5000) g;
+#     ANALYZE entity;"
+#
+# Levantar el stack:
+#   docker compose -f docker-compose.yml -f docker-compose.local-db.yml up -d --build
+# ──────────────────────────────────────────────────────────────────
