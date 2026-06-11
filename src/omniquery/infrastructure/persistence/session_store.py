@@ -23,6 +23,7 @@ from omniquery.config import PersistenceSettings
 from omniquery.domain.entities.eda_query import EdaQuery
 from omniquery.infrastructure.persistence.models import (
     Base,
+    OptimizationRecord,
     QueryRecord,
     ReportRecord,
     SessionRecord,
@@ -156,6 +157,44 @@ class PersistenceStore:
                 s.add(ReportRecord(query_id=q.id, markdown=report_markdown))
             await s.commit()
             return q.id
+
+    async def record_optimization(
+        self,
+        *,
+        connection_url: str,
+        db_engine: str,
+        language: str,
+        original_sql: str,
+        optimized_sql: str,
+        was_rewritten: bool,
+        applied_rule: str,
+        equivalence_checked: bool,
+        improvement_ratio: float | None,
+        findings_count: int,
+        error: str,
+        duration_ms: int,
+    ) -> str:
+        """Persist one optimizer run (OmniTune). Returns the record id."""
+        if not self._settings.enabled:
+            return ""
+        async with self._session() as s:
+            row = OptimizationRecord(
+                connection_fingerprint=_fingerprint_url(connection_url),
+                db_engine=db_engine,
+                language=language,
+                original_sql=original_sql,
+                optimized_sql=optimized_sql,
+                was_rewritten=was_rewritten,
+                applied_rule=applied_rule,
+                equivalence_checked=equivalence_checked,
+                improvement_ratio=improvement_ratio,
+                findings_count=findings_count,
+                error=error,
+                duration_ms=duration_ms,
+            )
+            s.add(row)
+            await s.commit()
+            return row.id
 
 
 @asynccontextmanager

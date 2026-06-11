@@ -1,0 +1,51 @@
+name: optimize_slow_queries
+
+fixture:
+  url: sqlite+aiosqlite:///.tmp/eval_optimize.db
+  ddl: tests/eval/fixtures/optimize_workload.sql
+
+# Each case runs through OptimizeQueryUseCase with NO LLM (deterministic).
+# expect_rewrite: whether a rewrite should be proposed.
+# expected_rule: the AST rule expected to win (when expect_rewrite).
+# expected_findings: rule_ids that must be present in the diagnosis.
+cases:
+  - id: redundant-self-subquery
+    sql: >-
+      SELECT * FROM customers b WHERE b.id IN
+      (SELECT a.id FROM customers a WHERE a.country = :c)
+    expect_rewrite: true
+    expected_rule: REDUNDANT_SELF_SUBQUERY
+    expected_findings: [SELECT_STAR]
+
+  - id: unindexed-filter-no-rewrite
+    sql: "SELECT id FROM orders WHERE status = :s"
+    expect_rewrite: false
+    expected_findings: [MISSING_WHERE_INDEX]
+
+  - id: indexed-filter-clean
+    sql: "SELECT id FROM customers WHERE email = :email"
+    expect_rewrite: false
+    expected_findings: []
+
+  - id: leading-wildcard
+    sql: "SELECT id FROM customers WHERE email LIKE '%@example.com'"
+    expect_rewrite: false
+    expected_findings: [LEADING_WILDCARD_LIKE]
+
+  - id: large-offset
+    sql: >-
+      SELECT id FROM orders ORDER BY created_at LIMIT 20 OFFSET 10000
+    expect_rewrite: false
+    expected_findings: [LARGE_OFFSET]
+
+  - id: select-star-on-join
+    sql: >-
+      SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id
+      WHERE c.country = :c
+    expect_rewrite: false
+    expected_findings: [SELECT_STAR]
+
+  - id: already-optimal
+    sql: "SELECT email FROM customers WHERE id = :id"
+    expect_rewrite: false
+    expected_findings: []

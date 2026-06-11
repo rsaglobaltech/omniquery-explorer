@@ -67,6 +67,8 @@ class CacheSettings(BaseSettings):
     schema_ttl_seconds: int = 3600
     profile_ttl_seconds: int = 1800
     embedding_ttl_seconds: int = 86_400
+    # Optimizer results: short TTL — plans depend on stats/indexes that move.
+    optimize_ttl_seconds: int = 900
 
     @field_validator("dir")
     @classmethod

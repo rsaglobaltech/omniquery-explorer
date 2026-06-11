@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from omniquery.domain.entities.optimization import (
     FindingSeverity,
@@ -25,11 +26,18 @@ from omniquery.domain.ports.outbound.query_rewriter_port import (
     QueryRewriterPort,
     RewriteContext,
 )
+from omniquery.infrastructure.cache.optimize_cache import OptimizeResultCache
 from omniquery.infrastructure.db import sql_guard
 from omniquery.infrastructure.governance.cost_guard import BudgetExceeded, BudgetTracker
 from omniquery.infrastructure.governance.pii_policy import PiiPolicy
-from omniquery.infrastructure.optimization import antipattern_rules, ast_rewrites
+from omniquery.infrastructure.observability.tracing import span
+from omniquery.infrastructure.optimization import (
+    antipattern_rules,
+    ast_rewrites,
+    spring_data_parser,
+)
 from omniquery.infrastructure.optimization.query_extractor import extract_query_text
+from omniquery.infrastructure.persistence.session_store import PersistenceStore
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,8 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
         translator: DialectTranslatorPort | None = None,
         budget: BudgetTracker | None = None,
         pii: PiiPolicy | None = None,
+        store: PersistenceStore | None = None,
+        cache: OptimizeResultCache | None = None,
     ) -> None:
         self._db = db
         self._plan_analyzer = plan_analyzer
@@ -66,18 +76,86 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
         self._translator = translator
         self._budget = budget
         self._pii = pii
+        # Optional: results are persisted when a store is wired in.
+        self._store = store
+        # Optional: exact-match result cache (short TTL, plans go stale).
+        self._cache = cache
 
     async def optimize(self, request: OptimizationRequest) -> OptimizationResult:
+        if self._cache is not None:
+            cached = self._cache.get(
+                request.original_query,
+                request.language.value,
+                request.connection_url,
+            )
+            if cached is not None:
+                logger.info("optimize cache HIT")
+                return cached
+
+        with span("usecase.optimize", language=request.language.value):
+            result, engine_name, started = await self._optimize_inner(request)
+        await self._persist(request, result, engine_name, started)
+        if self._cache is not None:
+            self._cache.put(
+                request.original_query,
+                request.language.value,
+                request.connection_url,
+                result,
+            )
+        return result
+
+    async def _persist(
+        self,
+        request: OptimizationRequest,
+        result: OptimizationResult,
+        engine_name: str,
+        started: float,
+    ) -> None:
+        """Best-effort audit trail: a storage failure never breaks the result."""
+        if self._store is None:
+            return
+        try:
+            await self._store.record_optimization(
+                connection_url=request.connection_url,
+                db_engine=engine_name,
+                language=request.language.value,
+                original_sql=result.original_sql or request.original_query,
+                optimized_sql=result.optimized_sql,
+                was_rewritten=result.was_rewritten,
+                applied_rule=result.applied_rule or "",
+                equivalence_checked=result.equivalence_checked,
+                improvement_ratio=result.improvement_ratio,
+                findings_count=len(result.findings),
+                error=result.error or "",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("failed to persist optimization record")
+
+    async def _optimize_inner(
+        self, request: OptimizationRequest
+    ) -> tuple[OptimizationResult, str, float]:
+        started = time.perf_counter()
         result = OptimizationResult(original_query=request.original_query)
+        engine_name = ""
 
         try:
             if request.language == QueryLanguage.SPRING_DATA:
-                # Derived-method-name parsing is phase 4 territory.
-                result.error = (
-                    "Language 'spring_data' not supported yet; pass the "
-                    "generated HQL or native SQL instead."
-                )
-                return result
+                # Derived method name → HQL, then the normal HQL path.
+                try:
+                    request = OptimizationRequest(
+                        original_query=spring_data_parser.to_hql(
+                            request.original_query
+                        ),
+                        language=QueryLanguage.JPQL,
+                        connection_url=request.connection_url,
+                        params=request.params,
+                        goal=request.goal,
+                        max_candidates=request.max_candidates,
+                    )
+                except spring_data_parser.SpringDataParseError as exc:
+                    result.error = f"spring_data: {exc}"
+                    return result, engine_name, started
             if (
                 request.language != QueryLanguage.SQL
                 and self._translator is None
@@ -86,14 +164,14 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
                     f"Language {request.language.value!r} requires a dialect "
                     "translator and none is configured."
                 )
-                return result
+                return result, engine_name, started
 
             if self._budget is not None:
                 try:
                     self._budget.register_query(request.connection_url)
                 except BudgetExceeded as bx:
                     result.error = str(bx)
-                    return result
+                    return result, engine_name, started
 
             # Step 0 — normalize: strip @Query wrappers, Java string
             # concatenation, escapes and ?N positional params. Plain SQL
@@ -102,6 +180,7 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
 
             schema = await self._db.get_schema(request.connection_url)
             engine = schema.engine
+            engine_name = getattr(engine, "value", str(engine))
 
             # Step 0b — HQL/JPQL: Hibernate-specific findings live in the
             # source text (JOIN FETCH disappears in SQL), then translate.
@@ -113,9 +192,10 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
                 llm_schema = (
                     self._pii.redact_schema(schema) if self._pii else schema
                 )
-                sql = await self._translator.to_sql(
-                    query_text, request.language, llm_schema
-                )
+                with span("optimize.translate", language=request.language.value):
+                    sql = await self._translator.to_sql(
+                        query_text, request.language, llm_schema
+                    )
             else:
                 sql = query_text
 
@@ -130,12 +210,17 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
             # the BEFORE plan are independent → fetch concurrently.
             tables = sql_guard.referenced_tables(sql, engine)
             sql_guard.validate_against_schema(sql, schema.table_names, engine)
-            indexes, plan_before = await asyncio.gather(
-                self._index_catalog.get_indexes(request.connection_url, tables),
-                self._plan_analyzer.explain(
-                    request.connection_url, sql, request.params
-                ),
-            )
+            with span(
+                "optimize.explain_before", engine=engine_name, tables=len(tables)
+            ):
+                indexes, plan_before = await asyncio.gather(
+                    self._index_catalog.get_indexes(
+                        request.connection_url, tables
+                    ),
+                    self._plan_analyzer.explain(
+                        request.connection_url, sql, request.params
+                    ),
+                )
             result.plan_before = plan_before
 
             # Step 3 — static anti-pattern rules (deterministic).
@@ -164,40 +249,42 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
             ]
 
             # Step 4 — deterministic AST rewrites (the fast path).
-            candidates = ast_rewrites.propose_rewrites(sql, engine, schema)
-            winner, plan_after = await self._pick_winner(
-                request, schema.table_names, engine, candidates, plan_before
-            )
+            with span("optimize.rewrite_det"):
+                candidates = ast_rewrites.propose_rewrites(sql, engine, schema)
+                winner, plan_after = await self._pick_winner(
+                    request, schema.table_names, engine, candidates, plan_before
+                )
 
             # Step 5 — LLM fallback, only when the rules found nothing.
             if winner is None and self._rewriter is not None:
                 llm_schema = (
                     self._pii.redact_schema(schema) if self._pii else schema
                 )
-                output = await self._rewriter.rewrite(
-                    RewriteContext(
-                        sql=sql,
-                        schema=llm_schema,
-                        indexes=tuple(indexes),
-                        findings=tuple(findings),
-                        plan=plan_before,
-                        goal=request.goal,
+                with span("optimize.rewrite_llm"):
+                    output = await self._rewriter.rewrite(
+                        RewriteContext(
+                            sql=sql,
+                            schema=llm_schema,
+                            indexes=tuple(indexes),
+                            findings=tuple(findings),
+                            plan=plan_before,
+                            goal=request.goal,
+                        )
                     )
-                )
-                result.explanation_markdown = output.explanation_markdown
-                result.recommended_indexes.extend(
-                    i
-                    for i in output.recommended_indexes
-                    if i not in result.recommended_indexes
-                )
-                if output.candidate is not None:
-                    winner, plan_after = await self._pick_winner(
-                        request,
-                        schema.table_names,
-                        engine,
-                        [output.candidate],
-                        plan_before,
+                    result.explanation_markdown = output.explanation_markdown
+                    result.recommended_indexes.extend(
+                        i
+                        for i in output.recommended_indexes
+                        if i not in result.recommended_indexes
                     )
+                    if output.candidate is not None:
+                        winner, plan_after = await self._pick_winner(
+                            request,
+                            schema.table_names,
+                            engine,
+                            [output.candidate],
+                            plan_before,
+                        )
 
             if winner is not None:
                 result.optimized_sql = winner.sql
@@ -222,7 +309,7 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
             logger.error("optimize pipeline failed: %s", exc, exc_info=True)
             result.error = str(exc)
 
-        return result
+        return result, engine_name, started
 
     async def _pick_winner(
         self,
@@ -257,9 +344,10 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
                 logger.info("candidate %s rejected by guard: %s", cand.rule_id, exc)
                 continue
 
-            plan_after = await self._plan_analyzer.explain(
-                request.connection_url, cand.sql, request.params
-            )
+            with span("optimize.explain_after", rule=cand.rule_id):
+                plan_after = await self._plan_analyzer.explain(
+                    request.connection_url, cand.sql, request.params
+                )
 
             if (
                 plan_before is not None

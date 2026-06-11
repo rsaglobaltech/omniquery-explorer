@@ -12,7 +12,15 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -81,3 +89,30 @@ class ReportRecord(Base):
     )
 
     query: Mapped[QueryRecord] = relationship(back_populates="report")
+
+
+class OptimizationRecord(Base):
+    """One row per OptimizeQueryUseCase run (OmniTune).
+
+    Standalone (no session FK): optimizer calls arrive per-query from the
+    IDE plugin or CLI without a surrounding analyst session.
+    """
+
+    __tablename__ = "optimizations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    connection_fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    db_engine: Mapped[str] = mapped_column(String(32), default="")
+    language: Mapped[str] = mapped_column(String(16), default="sql")
+    original_sql: Mapped[str] = mapped_column(Text, default="")
+    optimized_sql: Mapped[str] = mapped_column(Text, default="")
+    was_rewritten: Mapped[bool] = mapped_column(Boolean, default=False)
+    applied_rule: Mapped[str] = mapped_column(String(64), default="")
+    equivalence_checked: Mapped[bool] = mapped_column(Boolean, default=False)
+    improvement_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    findings_count: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )

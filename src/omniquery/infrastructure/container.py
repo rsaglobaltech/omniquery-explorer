@@ -18,6 +18,7 @@ from omniquery.domain.ports.outbound.llm_port import LlmPort
 from omniquery.infrastructure.cache.cached_database import CachedDatabasePort
 from omniquery.infrastructure.cache.cached_embedding import CachedEmbeddingPort
 from omniquery.infrastructure.cache.disk_cache import DiskCache
+from omniquery.infrastructure.cache.optimize_cache import OptimizeResultCache
 from omniquery.infrastructure.cache.semantic_cache import SemanticQueryCache
 from omniquery.infrastructure.db.adapter_factory import resolve_db_adapter
 from omniquery.infrastructure.db.index_catalog_adapter import SqlIndexCatalogAdapter
@@ -125,6 +126,11 @@ class Container:
             translator=LlmHqlTranslatorAdapter(self._llm),
             budget=self._budget,
             pii=self._pii,
+            store=self._store,
+            cache=OptimizeResultCache(
+                self._settings.cache,
+                DiskCache(self._settings.cache.dir, "optimize"),
+            ),
         )
 
     def eda_session_graph(self, connection_url: str) -> EdaSessionGraph:

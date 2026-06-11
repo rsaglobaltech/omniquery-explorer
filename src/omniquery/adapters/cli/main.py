@@ -203,7 +203,7 @@ def optimize(
     ),
     url: str | None = typer.Option(None, "--url", "-u", help="SQLAlchemy async connection URL."),
     lang: str = typer.Option(
-        "sql", "--lang", help="Query language: sql | hql | jpql."
+        "sql", "--lang", help="Query language: sql | hql | jpql | spring_data."
     ),
     goal: str | None = typer.Option(
         None, "--goal", "-g", help="Optimization goal hint passed to the rewriter."
@@ -219,10 +219,13 @@ def optimize(
     Examples:\n
         omniquery optimize "SELECT * FROM orders WHERE id IN (SELECT id FROM orders WHERE status = 'x')"\n
         omniquery optimize --file slow_query.hql --lang hql\n
-        omniquery optimize --file repo_snippet.java --lang hql --goal "reduce p99 latency"
+        omniquery optimize --file repo_snippet.java --lang hql --goal "reduce p99 latency"\n
+        omniquery optimize "Order#findByStatusOrderByCreatedAtDesc" --lang spring_data
     """
-    if lang.lower() not in {"sql", "hql", "jpql"}:
-        raise typer.BadParameter(f"--lang must be sql, hql or jpql (got {lang!r})")
+    if lang.lower() not in {"sql", "hql", "jpql", "spring_data"}:
+        raise typer.BadParameter(
+            f"--lang must be sql, hql, jpql or spring_data (got {lang!r})"
+        )
     if query is None and file is None:
         print_error("Provide the query inline or via --file.")
         raise typer.Exit(code=1)

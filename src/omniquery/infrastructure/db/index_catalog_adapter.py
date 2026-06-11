@@ -25,6 +25,34 @@ logger = logging.getLogger(__name__)
 _PG_INDEXDEF_COLS = re.compile(r"\(([^)]*)\)\s*$")
 
 
+def oracle_rows_to_indexes(
+    table: str, rows: Iterable[tuple]
+) -> list[IndexInfo]:
+    """Group (index_name, uniqueness, index_type, column_name, position)
+    rows — already ordered by position — into one IndexInfo per index."""
+    grouped: dict[str, dict] = {}
+    for name, uniq, itype, col, _pos in rows:
+        entry = grouped.setdefault(
+            str(name),
+            {
+                "unique": str(uniq).upper() == "UNIQUE",
+                "type": str(itype or "").lower(),
+                "columns": [],
+            },
+        )
+        entry["columns"].append(str(col))
+    return [
+        IndexInfo(
+            table=table,
+            name=name,
+            columns=tuple(entry["columns"]),
+            unique=entry["unique"],
+            index_type=entry["type"],
+        )
+        for name, entry in grouped.items()
+    ]
+
+
 class SqlIndexCatalogAdapter(IndexCatalogPort):
     """Concrete IndexCatalogPort over dialect-specific catalogue queries."""
 
@@ -42,6 +70,8 @@ class SqlIndexCatalogAdapter(IndexCatalogPort):
                 return await self._mysql(connection_url, tables)
             if scheme == "sqlite":
                 return await self._sqlite(connection_url, tables)
+            if scheme == "oracle":
+                return await self._oracle(connection_url, tables)
         except Exception as exc:  # noqa: BLE001 — catalogue read is best effort
             logger.warning("index catalogue read failed: %s", exc)
         return []
@@ -109,6 +139,34 @@ class SqlIndexCatalogAdapter(IndexCatalogPort):
                             unique=cols[0][2] if cols else False,
                         )
                     )
+        return out
+
+    async def _oracle(
+        self, connection_url: str, tables: Iterable[str]
+    ) -> list[IndexInfo]:
+        engine = await self._pool.get(connection_url)
+        out: list[IndexInfo] = []
+        async with engine.connect() as conn:
+            for table in tables:
+                # ALL_INDEXES for uniqueness/type, ALL_IND_COLUMNS for the
+                # ordered column list. Oracle stores identifiers uppercase
+                # unless quoted, hence UPPER() on both sides.
+                result = await conn.execute(
+                    text(
+                        "SELECT i.index_name, i.uniqueness, i.index_type, "
+                        "c.column_name, c.column_position "
+                        "FROM all_indexes i "
+                        "JOIN all_ind_columns c "
+                        "  ON c.index_name = i.index_name "
+                        " AND c.index_owner = i.owner "
+                        "WHERE UPPER(i.table_name) = UPPER(:t) "
+                        "ORDER BY i.index_name, c.column_position"
+                    ),
+                    {"t": table},
+                )
+                out.extend(
+                    oracle_rows_to_indexes(table, result.fetchall())
+                )
         return out
 
     async def _sqlite(
