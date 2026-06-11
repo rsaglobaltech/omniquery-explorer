@@ -33,14 +33,33 @@ crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y
 (`POST /optimize` 200 + rewrite; perfil desconocido → 400; `/profiles/local/check` →
 `ok, 4.8ms`; DB caída → `ok:false` sin credenciales; sin API key → 401; `/docs` → 200).
 
-### Qué falta (todo en Fase 4)
+### Fase 4 backend — HECHO 2026-06-11 (`430fb27`, `a8b052e`)
 
-**Backend:** persistencia de resultados (`PersistenceStore`) · spans OTel `optimize.*` ·
-índices Oracle (`ALL_INDEXES`) · `spring_data` (parser método derivado) · sidecar Hibernate
-(traducción fiel) · equivalencia por muestreo en réplica · semantic cache + SSE incremental
-real (LangGraph) · integration tests EXPLAIN real + eval harness (`equivalence_rate`,
-`false_rewrite_rate`) · reglas `N_PLUS_ONE`/`EAGER_FETCH_ABUSE` (necesitan anotaciones de
-entidad desde el plugin).
+- ✅ Persistencia: `OptimizationRecord` + `record_optimization` + migración Alembic
+  `202606110001`; best-effort (fallo de storage nunca rompe el resultado).
+- ✅ Spans OTel: `usecase.optimize`, `optimize.translate`, `explain_before`,
+  `rewrite_det`, `rewrite_llm`, `explain_after` (por candidato).
+- ✅ Índices Oracle (`ALL_INDEXES`+`ALL_IND_COLUMNS`), agrupación como función pura testeada.
+- ✅ `spring_data`: parser `Entity#findBy…` → HQL (operadores, IgnoreCase, OrderBy,
+  Distinct, Top/First, count/exists) → ruta JPQL existente; CLI `--lang spring_data`.
+- ✅ Cache exact-match de resultados (`OptimizeResultCache`, DiskCache, TTL 15 min,
+  clave fingerprint+lenguaje+SQL normalizado; nunca cachea errores).
+- ✅ Integration tests SQLite real (EXPLAIN, PRAGMA índices, guard) + eval harness
+  (`tests/eval/test_optimize_harness.py`, dataset YAML 7 casos):
+  `false_rewrite_rate == 0`, `equivalence_rate == 1.0` en ruta sin coste. **385 tests.**
+- ✅ **Despliegue Docker local verificado**: `docker compose -f docker-compose.yml -f
+  docker-compose.local-db.yml up --build` → web+ollama+postgres+mysql healthy;
+  `/profiles/local-pg/check` ok 176ms; `POST /optimize` contra PG dockerizado →
+  `REDUNDANT_SELF_SUBQUERY` probado; spring_data E2E con llama3.2; persistencia
+  verificada en `/data/omniquery.db`. API key default dev: `dev-key` (override por `.env`).
+
+### Qué falta
+
+**Backend:** sidecar Hibernate (traducción fiel — llama3.2 traduce HQL impreciso,
+p.ej. `=` → `LIKE LOWER`) · equivalencia por muestreo en réplica · SSE incremental real
+(LangGraph) + streaming de explicación · reglas `N_PLUS_ONE`/`EAGER_FETCH_ABUSE`
+(necesitan anotaciones de entidad desde el plugin) · binding de `params` reales en
+EXPLAIN (hoy `:param` → plan trivial coste 0 en PG).
 
 **Plugin:** inspection en tiempo real (reglas estáticas, debounce) · test de
 `OptimizeQueryAction` con backend mock · render markdown de la explicación · publicación
@@ -51,22 +70,22 @@ en Marketplace.
 | Entidades dominio (§3) | ✅ | `domain/entities/optimization.py` + `RewriteCandidate`. |
 | Puerto inbound (§4) | ✅ | Nombre real: `QueryOptimizerUseCase` (no `QueryOptimizerPort`). |
 | `PlanAnalyzerPort` + adapter (§4) | ✅ | PG/MySQL/SQLite. Oracle/DuckDB → `None` (sin plan portable). |
-| `IndexCatalogPort` + adapter (§4) | ✅ | PG/MySQL/SQLite. Oracle (`ALL_INDEXES`) pendiente. |
+| `IndexCatalogPort` + adapter (§4) | ✅ | PG/MySQL/SQLite/Oracle (`ALL_INDEXES`+`ALL_IND_COLUMNS`). |
 | `QueryRewriterPort` + LLM adapter (§4) | ✅ | Fallback sobre `LlmPort.chat`; salida re-guardada. |
-| `DialectTranslatorPort` HQL→SQL (§4, §7) | ✅ | `LlmHqlTranslatorAdapter` (heurístico LLM); sidecar Hibernate F4. `spring_data` sigue rechazado. |
-| `OptimizeQueryUseCase` (§5) | ✅ | Sin persistencia (paso 12) ni spans OTel propios (§11) aún. |
+| `DialectTranslatorPort` HQL→SQL (§4, §7) | ✅ | `LlmHqlTranslatorAdapter` (heurístico LLM); sidecar Hibernate pendiente. `spring_data` → parser propio → JPQL. |
+| `OptimizeQueryUseCase` (§5) | ✅ | Con persistencia (paso 12), spans OTel `optimize.*` y cache exact-match. |
 | Reglas estáticas (§6) | ✅ 11 | Las 10 del plan + `ORDER_BY_NO_LIMIT` extra. |
 | Reglas Hibernate (§6) | ✅ 2/4 | `MULTIPLE_BAG_FETCH`, `PAGINATION_WITH_FETCH` (texto HQL). `N_PLUS_ONE`/`EAGER_FETCH_ABUSE` necesitan anotaciones de entidad → plugin (F3/F4). |
 | Preprocesado `@Query` (§6.1) | ✅ backend | `query_extractor.py`: desconcatena Java, unescapa, `?N`→`:pN`. Lado PSI en plugin (F3). |
 | Rewrites AST (§6.2) | ✅ 3 | IN→EXISTS, redundant-self-subquery (PK probado), sqlglot optimizer (no probado, solo gana con plan medido). Projection pruning / CTE extraction vía sqlglot pipeline. |
-| Pipeline dos niveles (§6.3) | ✅ parcial | Ruta rápida sin LLM + `asyncio.gather` (índices‖plan). No LangGraph dedicado ni semantic cache ni streaming de explicación. |
-| CLI `omniquery optimize` (§9.1) | ✅ | Con `--lang sql\|hql\|jpql`, `--file`, `--goal`. |
+| Pipeline dos niveles (§6.3) | ✅ parcial | Ruta rápida sin LLM + `asyncio.gather` (índices‖plan) + cache de resultados. No LangGraph dedicado ni streaming de explicación. |
+| CLI `omniquery optimize` (§9.1) | ✅ | Con `--lang sql\|hql\|jpql\|spring_data`, `--file`, `--goal`. |
 | `POST /optimize` + SSE (§9.2) | ✅ | SSE emite desde resultado terminado; emisión incremental real con LangGraph (F4). |
 | Config `PROFILES` (§9.4) | ✅ | `PROFILES_MAP="id=url;id2=url2"`; `profile_id` desconocido → 400. |
 | Endpoints perfiles (extra) | ✅ | `GET /profiles` (ids+dialecto, sin URL) y `GET /profiles/{id}/check` (ping server-side, errores sanitizados). |
 | Swagger/OpenAPI (extra) | ✅ | `/docs` + `/redoc`; Authorize para `X-API-Key` vía `APIKeyHeader`; tags `health/eda/optimize/profiles`. |
 | Plugin OmniTune (§10) | ✅ MVP | Repo `../omnitune-intellij`. Action+intention+toolwindow+settings (PasswordSafe)+replace+**Test Connection** (combo de perfiles desde backend). Inspection en vivo → F4. |
-| Tests (§12) | ✅ unit | 290 backend (reglas, rewrites, parsers, extractor, perfiles, endpoints) + 13 plugin. Integration EXPLAIN real + eval harness pendientes. |
+| Tests (§12) | ✅ | 385 backend (unit+integration SQLite real+eval harness) + 13 plugin. |
 | Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
 
 ---
@@ -649,14 +668,18 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
       corre SIEMPRE en OmniExplorer; el plugin nunca abre conexión a DB.
 - [x] Fixes post-runIde: PasswordSafe fuera del EDT (SlowOperations) + `intentionDescriptions/`.
 
-**Fase 4 — Fidelidad y polish.** ⬜ PENDIENTE
+**Fase 4 — Fidelidad y polish.** 🟨 PARCIAL (backend hecho `430fb27`; ver Estado arriba)
+- [x] Persistencia de resultados + spans OTel `optimize.*` (movidos de F2)
+- [x] Índices Oracle (`ALL_INDEXES`)
+- [x] Semantic cache para optimize (exact-match, TTL 15 min)
+- [x] Integration tests EXPLAIN real + eval harness (`equivalence_rate`, `false_rewrite_rate`)
+- [x] `spring_data`: parser de método derivado (`findByXAndY`) → HQL
+- [x] Despliegue Docker local (compose + perfiles + smoke E2E)
 - [ ] `HibernateSidecarTranslator` (traducción exacta vía Hibernate real)
 - [ ] Validación de equivalencia por muestreo (no-prod)
 - [ ] Inspection en tiempo real (reglas estáticas, debounce)
-- [ ] Semantic cache para optimize + streaming de explicación markdown
-- [ ] Integration tests EXPLAIN real + eval harness (`equivalence_rate`, `false_rewrite_rate`)
+- [ ] Streaming de explicación markdown + SSE incremental (LangGraph)
 - [ ] Recomendación de índices con impacto estimado + dashboard
-- [ ] `spring_data`: parser de método derivado (`findByXAndY`) → HQL
 - [ ] Plugin: test de `OptimizeQueryAction` con backend mock, render markdown de explicación,
       publicación en Marketplace
 
