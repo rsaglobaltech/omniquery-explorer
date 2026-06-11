@@ -16,9 +16,14 @@
 
 ---
 
-## ⏳ Estado de implementación (2026-06-10, rama `feature/query-optimization`)
+## ⏳ Estado de implementación (2026-06-11, rama `feature/query-optimization`)
 
-**Fase 1 COMPLETADA** (`07349e9`) · **Fase 2 COMPLETADA** (`097b30d`).
+**Fase 1 COMPLETADA** (`07349e9`) · **Fase 2 COMPLETADA** (`097b30d`) ·
+**Fase 3 COMPLETADA** (repo aparte `../omnitune-intellij`, commit `a998bf1`).
+Plugin verificado: compila contra IDEA CE 2024.2.5 (`useInstaller=false` — el
+instalador .app macOS produce transform corrupto), 13 unit tests verdes
+(SSE parser, escape literal Java, extracción PSI con `LightJavaCodeInsightFixtureTestCase`),
+`buildPlugin` genera `omnitune-intellij-0.1.0.zip`.
 Verificado: 288 unit tests, ruff, mypy, bandit, smoke CLI (ejemplo §6.1 con `@Query` Java
 crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y smoke HTTP
 (`POST /optimize` con `profile_id`, 200 + rewrite; perfil desconocido → 400).
@@ -40,7 +45,7 @@ crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y
 | CLI `omniquery optimize` (§9.1) | ✅ | Con `--lang sql\|hql\|jpql`, `--file`, `--goal`. |
 | `POST /optimize` + SSE (§9.2) | ✅ | SSE emite desde resultado terminado; emisión incremental real con LangGraph (F4). |
 | Config `PROFILES` (§9.4) | ✅ | `PROFILES_MAP="id=url;id2=url2"`; `profile_id` desconocido → 400. |
-| Plugin OmniTune (§10) | ❌ Fase 3 | |
+| Plugin OmniTune (§10) | ✅ MVP | Repo `../omnitune-intellij`. Action+intention+toolwindow+settings (PasswordSafe)+replace. Inspection en vivo → F4. |
 | Tests (§12) | ✅ unit | 60+ nuevos (reglas, rewrites, parsers, extractor, perfiles). Integration EXPLAIN real + eval harness pendientes. |
 | Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
 
@@ -608,12 +613,17 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 - [ ] Persistencia de resultados (`PersistenceStore`) + spans OTel `optimize.*` → movido a F4
 - [ ] Índices Oracle (`ALL_INDEXES`) → movido a F4
 
-**Fase 3 — Plugin OmniTune MVP.** ⬜ PENDIENTE (repo aparte `omnitune-intellij/`)
-- [ ] Scaffold Kotlin + Gradle `org.jetbrains.intellij` + `plugin.xml`
-- [ ] `OptimizeQueryAction` (extracción PSI de `@Query`/`createQuery`/SQL)
-- [ ] `OmniTuneToolWindow` (diff, findings, plan) + Settings (`PasswordSafe`)
-- [ ] Quick-fix "Replace with optimized query"
-- [ ] Cliente HTTP contra `/optimize/stream`
+**Fase 3 — Plugin OmniTune MVP.** ✅ **HECHA** (repo aparte `../omnitune-intellij`, `a998bf1`)
+- [x] Scaffold Kotlin + IntelliJ Platform Gradle Plugin 2.x + `plugin.xml` (IDEA CE 2024.2, `sinceBuild=242`)
+- [x] `OptimizeQueryAction` + intention Alt+Enter (PSI: `@Query` con constant-folding de
+      concatenación, `nativeQuery` → sql, `createQuery`/`createNativeQuery`, selección, `.sql`)
+- [x] `OmniTuneToolWindow` (SQL antes/después, findings con severidad, diff via `DiffManager`,
+      plan/ratio, índices con "Copy as Flyway Migration" — solo clipboard, jamás aplica) +
+      Settings `Tools → OmniTune` (API key en `PasswordSafe`)
+- [x] Quick-fix "Replace in Editor" (`RangeMarker` sobrevive ediciones; re-escapa como
+      literal Java si el origen era anotación/argumento)
+- [x] Cliente HTTP/SSE contra `/optimize/stream` (`java.net.http`, parser SSE testeado)
+- [x] 13 unit tests (SSE, escape, extracción PSI). Test de action con backend mock → F4.
 
 **Fase 4 — Fidelidad y polish.** ⬜ PENDIENTE
 - [ ] `HibernateSidecarTranslator` (traducción exacta vía Hibernate real)
