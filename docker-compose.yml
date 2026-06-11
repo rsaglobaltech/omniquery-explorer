@@ -23,8 +23,11 @@ services:
         condition: service_started
     environment:
       ENVIRONMENT: development
-      LLM_PROVIDER: ollama
-      LLM_MODEL: llama3.2:latest
+      # Provider/model/key overridable via .env (gitignored) — e.g.
+      # LLM_PROVIDER=openai LLM_MODEL=gpt-4o-mini LLM_OPENAI_API_KEY=sk-…
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-llama3.2:latest}
+      LLM_OPENAI_API_KEY: ${LLM_OPENAI_API_KEY:-}
       LLM_OLLAMA_BASE_URL: http://ollama:11434
       OBS_LOG_LEVEL: INFO
       PERSIST_DATABASE_URL: sqlite+aiosqlite:////data/omniquery.db
