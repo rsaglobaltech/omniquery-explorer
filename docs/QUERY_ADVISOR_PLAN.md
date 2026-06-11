@@ -19,14 +19,32 @@
 ## ⏳ Estado de implementación (2026-06-11, rama `feature/query-optimization`)
 
 **Fase 1 COMPLETADA** (`07349e9`) · **Fase 2 COMPLETADA** (`097b30d`) ·
-**Fase 3 COMPLETADA** (repo aparte `../omnitune-intellij`, commit `a998bf1`).
+**Fase 3 COMPLETADA** (repo aparte `../omnitune-intellij`, `a998bf1`+`851e629`+`3e7cd64`) ·
+**Extras post-F3** (`093e523`): `GET /profiles`, `GET /profiles/{id}/check` (ping `SELECT 1`
+server-side, password enmascarado en errores), Swagger `/docs` con botón Authorize
+(`APIKeyHeader`) + tags OpenAPI.
 Plugin verificado: compila contra IDEA CE 2024.2.5 (`useInstaller=false` — el
 instalador .app macOS produce transform corrupto), 13 unit tests verdes
 (SSE parser, escape literal Java, extracción PSI con `LightJavaCodeInsightFixtureTestCase`),
-`buildPlugin` genera `omnitune-intellij-0.1.0.zip`.
-Verificado: 288 unit tests, ruff, mypy, bandit, smoke CLI (ejemplo §6.1 con `@Query` Java
+`buildPlugin` genera `omnitune-intellij-0.1.0.zip`, `runIde` arranca limpio
+(fix: PasswordSafe fuera del EDT; `intentionDescriptions/` añadidos).
+Backend verificado: 290 unit tests, ruff, mypy, smoke CLI (ejemplo §6.1 con `@Query` Java
 crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y smoke HTTP
-(`POST /optimize` con `profile_id`, 200 + rewrite; perfil desconocido → 400).
+(`POST /optimize` 200 + rewrite; perfil desconocido → 400; `/profiles/local/check` →
+`ok, 4.8ms`; DB caída → `ok:false` sin credenciales; sin API key → 401; `/docs` → 200).
+
+### Qué falta (todo en Fase 4)
+
+**Backend:** persistencia de resultados (`PersistenceStore`) · spans OTel `optimize.*` ·
+índices Oracle (`ALL_INDEXES`) · `spring_data` (parser método derivado) · sidecar Hibernate
+(traducción fiel) · equivalencia por muestreo en réplica · semantic cache + SSE incremental
+real (LangGraph) · integration tests EXPLAIN real + eval harness (`equivalence_rate`,
+`false_rewrite_rate`) · reglas `N_PLUS_ONE`/`EAGER_FETCH_ABUSE` (necesitan anotaciones de
+entidad desde el plugin).
+
+**Plugin:** inspection en tiempo real (reglas estáticas, debounce) · test de
+`OptimizeQueryAction` con backend mock · render markdown de la explicación · publicación
+en Marketplace.
 
 | Pieza | Estado | Notas |
 |---|---|---|
@@ -45,8 +63,10 @@ crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y
 | CLI `omniquery optimize` (§9.1) | ✅ | Con `--lang sql\|hql\|jpql`, `--file`, `--goal`. |
 | `POST /optimize` + SSE (§9.2) | ✅ | SSE emite desde resultado terminado; emisión incremental real con LangGraph (F4). |
 | Config `PROFILES` (§9.4) | ✅ | `PROFILES_MAP="id=url;id2=url2"`; `profile_id` desconocido → 400. |
-| Plugin OmniTune (§10) | ✅ MVP | Repo `../omnitune-intellij`. Action+intention+toolwindow+settings (PasswordSafe)+replace. Inspection en vivo → F4. |
-| Tests (§12) | ✅ unit | 60+ nuevos (reglas, rewrites, parsers, extractor, perfiles). Integration EXPLAIN real + eval harness pendientes. |
+| Endpoints perfiles (extra) | ✅ | `GET /profiles` (ids+dialecto, sin URL) y `GET /profiles/{id}/check` (ping server-side, errores sanitizados). |
+| Swagger/OpenAPI (extra) | ✅ | `/docs` + `/redoc`; Authorize para `X-API-Key` vía `APIKeyHeader`; tags `health/eda/optimize/profiles`. |
+| Plugin OmniTune (§10) | ✅ MVP | Repo `../omnitune-intellij`. Action+intention+toolwindow+settings (PasswordSafe)+replace+**Test Connection** (combo de perfiles desde backend). Inspection en vivo → F4. |
+| Tests (§12) | ✅ unit | 290 backend (reglas, rewrites, parsers, extractor, perfiles, endpoints) + 13 plugin. Integration EXPLAIN real + eval harness pendientes. |
 | Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
 
 ---
@@ -624,6 +644,10 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
       literal Java si el origen era anotación/argumento)
 - [x] Cliente HTTP/SSE contra `/optimize/stream` (`java.net.http`, parser SSE testeado)
 - [x] 13 unit tests (SSE, escape, extracción PSI). Test de action con backend mock → F4.
+- [x] **Test Connection** en Settings: backend (`/health`) → API key + combo de perfiles
+      (`/profiles`) → ping DB del perfil (`/profiles/{id}/check`). El chequeo de conexión
+      corre SIEMPRE en OmniExplorer; el plugin nunca abre conexión a DB.
+- [x] Fixes post-runIde: PasswordSafe fuera del EDT (SlowOperations) + `intentionDescriptions/`.
 
 **Fase 4 — Fidelidad y polish.** ⬜ PENDIENTE
 - [ ] `HibernateSidecarTranslator` (traducción exacta vía Hibernate real)
@@ -632,6 +656,9 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 - [ ] Semantic cache para optimize + streaming de explicación markdown
 - [ ] Integration tests EXPLAIN real + eval harness (`equivalence_rate`, `false_rewrite_rate`)
 - [ ] Recomendación de índices con impacto estimado + dashboard
+- [ ] `spring_data`: parser de método derivado (`findByXAndY`) → HQL
+- [ ] Plugin: test de `OptimizeQueryAction` con backend mock, render markdown de explicación,
+      publicación en Marketplace
 
 ---
 
