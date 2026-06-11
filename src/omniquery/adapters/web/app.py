@@ -10,8 +10,12 @@ Endpoints
 - POST /ask/stream         — same as /ask, streamed as Server-Sent Events
 - POST /explore            — schema + profiling + proposed questions
 - POST /schema             — schema introspection
+- POST /optimize           — query optimizer (OmniTune); /optimize/stream for SSE
+- GET  /profiles           — configured profile ids + dialect (no credentials)
+- GET  /profiles/{id}/check — backend-side SELECT 1 connectivity probe
 
 All write paths require ``X-API-Key`` when ``ENVIRONMENT=production``.
+Swagger UI at ``/docs`` (Authorize button for the API key), ReDoc at ``/redoc``.
 """
 
 from __future__ import annotations
@@ -19,12 +23,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 from omniquery.adapters.web.rate_limit import TokenBucketRateLimiter, identity_for
 from omniquery.adapters.web.schemas import (
@@ -36,6 +43,9 @@ from omniquery.adapters.web.schemas import (
     OptimizeRequest,
     OptimizeResponse,
     PlanModel,
+    ProfileCheckResponse,
+    ProfileInfo,
+    ProfilesResponse,
     SchemaRequest,
 )
 from omniquery.adapters.web.security import ApiKeyDep
@@ -43,6 +53,7 @@ from omniquery.config import get_settings
 from omniquery.domain.entities.eda_query import EdaQuery
 from omniquery.infrastructure.container import get_container
 from omniquery.infrastructure.db.adapter_factory import resolve_db_adapter
+from omniquery.infrastructure.db.engine_pool import get_default_pool
 from omniquery.infrastructure.logging.agent_observability import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -60,8 +71,29 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(
     title="OmniQuery Explorer API",
     version="0.1.0",
-    description="Agentic EDA pipeline exposed over HTTP.",
+    description=(
+        "Agentic EDA pipeline + query optimizer exposed over HTTP.\n\n"
+        "Authenticate via the **Authorize** button with your `X-API-Key` "
+        "(required when `ENVIRONMENT=production` or `WEB_API_KEYS` is set)."
+    ),
     lifespan=_lifespan,
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_tags=[
+        {"name": "health", "description": "Liveness and config snapshot."},
+        {"name": "eda", "description": "Exploratory data analysis pipeline."},
+        {
+            "name": "optimize",
+            "description": "Query optimizer (OmniTune). Never executes user "
+            "queries: EXPLAIN + static analysis only.",
+        },
+        {
+            "name": "profiles",
+            "description": "Named connection profiles (PROFILES_MAP). IDE "
+            "clients reference databases by id; credentials never leave "
+            "the backend.",
+        },
+    ],
 )
 
 app.add_middleware(
@@ -97,7 +129,7 @@ async def _rate_limit_middleware(request: Request, call_next):
     return await call_next(request)
 
 
-@app.get("/health", response_model=HealthResponse)
+@app.get("/health", response_model=HealthResponse, tags=["health"])
 async def health() -> HealthResponse:
     s = get_settings()
     return HealthResponse(
@@ -107,7 +139,7 @@ async def health() -> HealthResponse:
     )
 
 
-@app.post("/ask", response_model=AskResponse, dependencies=[ApiKeyDep])
+@app.post("/ask", response_model=AskResponse, tags=["eda"], dependencies=[ApiKeyDep])
 async def ask(req: AskRequest) -> AskResponse:
     container = get_container()
     url = req.connection_url.get_secret_value()
@@ -133,7 +165,7 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-@app.post("/ask/stream", dependencies=[ApiKeyDep])
+@app.post("/ask/stream", tags=["eda"], dependencies=[ApiKeyDep])
 async def ask_stream(req: AskRequest) -> StreamingResponse:
     container = get_container()
     url = req.connection_url.get_secret_value()
@@ -259,7 +291,12 @@ def _optimize_response_of(result) -> OptimizeResponse:
     )
 
 
-@app.post("/optimize", response_model=OptimizeResponse, dependencies=[ApiKeyDep])
+@app.post(
+    "/optimize",
+    response_model=OptimizeResponse,
+    tags=["optimize"],
+    dependencies=[ApiKeyDep],
+)
 async def optimize(req: OptimizeRequest) -> OptimizeResponse:
     """Analyse and rewrite a developer query (never executes it)."""
     url = _resolve_optimize_url(req)
@@ -270,7 +307,7 @@ async def optimize(req: OptimizeRequest) -> OptimizeResponse:
     return _optimize_response_of(result)
 
 
-@app.post("/optimize/stream", dependencies=[ApiKeyDep])
+@app.post("/optimize/stream", tags=["optimize"], dependencies=[ApiKeyDep])
 async def optimize_stream(req: OptimizeRequest) -> StreamingResponse:
     """Same as /optimize, delivered as SSE for progressive IDE display.
 
@@ -343,7 +380,83 @@ async def optimize_stream(req: OptimizeRequest) -> StreamingResponse:
     return StreamingResponse(_producer(), media_type="text/event-stream")
 
 
-@app.post("/explore", dependencies=[ApiKeyDep])
+def _dialect_of(connection_url: str) -> str:
+    """`postgresql+asyncpg://…` → `postgresql`. Never exposes the URL itself."""
+    return connection_url.partition("://")[0].partition("+")[0]
+
+
+def _sanitized_db_error(connection_url: str, exc: Exception) -> str:
+    """Driver errors may echo the DSN; mask the password before returning."""
+    message = f"{type(exc).__name__}: {exc}"
+    try:
+        password = make_url(connection_url).password
+    except Exception:  # noqa: BLE001 — unparseable URL, nothing to mask
+        password = None
+    if password:
+        message = message.replace(password, "***")
+    return message[:300]
+
+
+@app.get(
+    "/profiles",
+    response_model=ProfilesResponse,
+    tags=["profiles"],
+    dependencies=[ApiKeyDep],
+)
+async def profiles() -> ProfilesResponse:
+    """List configured connection profiles (id + dialect, no credentials)."""
+    settings = get_settings()
+    return ProfilesResponse(
+        profiles=[
+            ProfileInfo(
+                id=pid,
+                dialect=_dialect_of(settings.profiles.resolve(pid) or ""),
+            )
+            for pid in settings.profiles.profile_ids
+        ]
+    )
+
+
+@app.get(
+    "/profiles/{profile_id}/check",
+    response_model=ProfileCheckResponse,
+    tags=["profiles"],
+    dependencies=[ApiKeyDep],
+)
+async def check_profile(profile_id: str) -> ProfileCheckResponse:
+    """Probe a profile's database with SELECT 1, server-side.
+
+    The connectivity check always happens in the backend: IDE clients only
+    ever see ok/latency/error, never the connection URL.
+    """
+    url = get_settings().profiles.resolve(profile_id)
+    if url is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown profile_id {profile_id!r}. "
+            "Configure it via PROFILES_MAP.",
+        )
+    started = time.perf_counter()
+    try:
+        engine = await get_default_pool().get(url)
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+    except Exception as exc:  # noqa: BLE001 — surface any driver failure as ok=False
+        return ProfileCheckResponse(
+            profile_id=profile_id,
+            ok=False,
+            dialect=_dialect_of(url),
+            error=_sanitized_db_error(url, exc),
+        )
+    return ProfileCheckResponse(
+        profile_id=profile_id,
+        ok=True,
+        dialect=_dialect_of(url),
+        latency_ms=round((time.perf_counter() - started) * 1000, 1),
+    )
+
+
+@app.post("/explore", tags=["eda"], dependencies=[ApiKeyDep])
 async def explore(req: ExploreRequest) -> dict:
     container = get_container()
     url = req.connection_url.get_secret_value()
@@ -373,7 +486,7 @@ async def explore(req: ExploreRequest) -> dict:
     }
 
 
-@app.post("/schema", dependencies=[ApiKeyDep])
+@app.post("/schema", tags=["eda"], dependencies=[ApiKeyDep])
 async def schema(req: SchemaRequest) -> dict:
     url = req.connection_url.get_secret_value()
     adapter = resolve_db_adapter(url)

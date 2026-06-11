@@ -42,6 +42,27 @@ class HealthResponse(BaseModel):
     llm_model: str
 
 
+class ProfileInfo(BaseModel):
+    """Public view of a connection profile: id + dialect, never the URL."""
+
+    id: str
+    dialect: str
+
+
+class ProfilesResponse(BaseModel):
+    profiles: list[ProfileInfo]
+
+
+class ProfileCheckResponse(BaseModel):
+    """Result of a backend-side connectivity probe (SELECT 1)."""
+
+    profile_id: str
+    ok: bool
+    dialect: str = ""
+    latency_ms: float | None = None
+    error: str | None = None
+
+
 class OptimizeRequest(BaseModel):
     """Query-optimization request (developer assistant / OmniTune plugin).
 

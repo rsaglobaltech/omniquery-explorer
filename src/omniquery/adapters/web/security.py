@@ -10,9 +10,16 @@ from __future__ import annotations
 import os
 from typing import Annotated
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, HTTPException, status
+from fastapi.security import APIKeyHeader
 
 from omniquery.config import get_settings
+
+# APIKeyHeader (instead of a plain Header param) registers the scheme in the
+# OpenAPI spec, so Swagger UI shows an "Authorize" button for X-API-Key.
+_api_key_header = APIKeyHeader(
+    name="X-API-Key", auto_error=False, scheme_name="ApiKeyAuth"
+)
 
 
 def _accepted_keys() -> set[str]:
@@ -21,7 +28,7 @@ def _accepted_keys() -> set[str]:
 
 
 async def require_api_key(
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+    x_api_key: Annotated[str | None, Depends(_api_key_header)] = None,
 ) -> None:
     settings = get_settings()
     keys = _accepted_keys()
