@@ -30,6 +30,12 @@ services:
       PERSIST_DATABASE_URL: sqlite+aiosqlite:////data/omniquery.db
       WEB_HOST: 0.0.0.0
       WEB_PORT: "8000"
+      # OmniTune (IDE plugin) auth + named connection profiles. The
+      # defaults target the docker-compose.local-db.yml services; in any
+      # real deployment override both via .env — credentials live ONLY
+      # here, never in the IDE.
+      WEB_API_KEYS: ${WEB_API_KEYS:-dev-key}
+      PROFILES_MAP: ${PROFILES_MAP:-local-pg=postgresql+asyncpg://admin:Server2026@postgres:5432/omniquery_local;local-mysql=mysql+aiomysql://admin:Server2026@mysql:3306/videos_subcriptions_db}
     ports:
       - "8000:8000"
     volumes:
