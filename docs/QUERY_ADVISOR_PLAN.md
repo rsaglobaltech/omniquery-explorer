@@ -46,7 +46,7 @@ crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y
   clave fingerprint+lenguaje+SQL normalizado; nunca cachea errores).
 - ✅ Integration tests SQLite real (EXPLAIN, PRAGMA índices, guard) + eval harness
   (`tests/eval/test_optimize_harness.py`, dataset YAML 7 casos):
-  `false_rewrite_rate == 0`, `equivalence_rate == 1.0` en ruta sin coste. **385 tests.**
+  `false_rewrite_rate == 0`, `equivalence_rate == 1.0` en ruta sin coste. **395 tests.**
 - ✅ **Despliegue Docker local verificado**: `docker compose -f docker-compose.yml -f
   docker-compose.local-db.yml up --build` → web+ollama+postgres+mysql healthy;
   `/profiles/local-pg/check` ok 176ms; `POST /optimize` contra PG dockerizado →
@@ -56,10 +56,12 @@ crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y
 ### Qué falta
 
 **Backend:** sidecar Hibernate (traducción fiel — llama3.2 traduce HQL impreciso,
-p.ej. `=` → `LIKE LOWER`) · equivalencia por muestreo en réplica · SSE incremental real
-(LangGraph) + streaming de explicación · reglas `N_PLUS_ONE`/`EAGER_FETCH_ABUSE`
-(necesitan anotaciones de entidad desde el plugin) · binding de `params` reales en
-EXPLAIN (hoy `:param` → plan trivial coste 0 en PG).
+p.ej. `=` → `LIKE LOWER`) · equivalencia por muestreo en réplica · ~~SSE incremental real
+(LangGraph)~~ ✅ hecho · streaming token-a-token de la explicación (requiere
+`LlmPort.stream_chat`) · reglas `N_PLUS_ONE`/`EAGER_FETCH_ABUSE`
+(necesitan anotaciones de entidad desde el plugin) · ~~binding de `params` reales en
+EXPLAIN~~ ✅ hecho (`param_inference.py`: placeholder→columna→literal tipado; refinamiento
+por MCV/profiling pendiente).
 
 **Plugin:** inspection en tiempo real (reglas estáticas, debounce) · test de
 `OptimizeQueryAction` con backend mock · render markdown de la explicación · publicación
@@ -78,14 +80,14 @@ en Marketplace.
 | Reglas Hibernate (§6) | ✅ 2/4 | `MULTIPLE_BAG_FETCH`, `PAGINATION_WITH_FETCH` (texto HQL). `N_PLUS_ONE`/`EAGER_FETCH_ABUSE` necesitan anotaciones de entidad → plugin (F3/F4). |
 | Preprocesado `@Query` (§6.1) | ✅ backend | `query_extractor.py`: desconcatena Java, unescapa, `?N`→`:pN`. Lado PSI en plugin (F3). |
 | Rewrites AST (§6.2) | ✅ 3 | IN→EXISTS, redundant-self-subquery (PK probado), sqlglot optimizer (no probado, solo gana con plan medido). Projection pruning / CTE extraction vía sqlglot pipeline. |
-| Pipeline dos niveles (§6.3) | ✅ parcial | Ruta rápida sin LLM + `asyncio.gather` (índices‖plan) + cache de resultados. No LangGraph dedicado ni streaming de explicación. |
+| Pipeline dos niveles (§6.3) | ✅ | LangGraph `OptimizeSessionGraph` (normalize→fetch_schema→translate→context→static_analyze→rewrite_det→[rewrite_llm]→finalize). Ruta rápida sin LLM + `asyncio.gather` (índices‖plan) + cache de resultados. |
 | CLI `omniquery optimize` (§9.1) | ✅ | Con `--lang sql\|hql\|jpql\|spring_data`, `--file`, `--goal`. |
-| `POST /optimize` + SSE (§9.2) | ✅ | SSE emite desde resultado terminado; emisión incremental real con LangGraph (F4). |
+| `POST /optimize` + SSE (§9.2) | ✅ | SSE incremental real vía LangGraph `astream`: `started`→`translated`→`plan_before`→`findings`→`optimized`→`plans`→`done`/`error`. Cada evento se vacía al terminar su nodo; cache-hit se reproduce con la misma secuencia. |
 | Config `PROFILES` (§9.4) | ✅ | `PROFILES_MAP="id=url;id2=url2"`; `profile_id` desconocido → 400. |
 | Endpoints perfiles (extra) | ✅ | `GET /profiles` (ids+dialecto, sin URL) y `GET /profiles/{id}/check` (ping server-side, errores sanitizados). |
 | Swagger/OpenAPI (extra) | ✅ | `/docs` + `/redoc`; Authorize para `X-API-Key` vía `APIKeyHeader`; tags `health/eda/optimize/profiles`. |
 | Plugin OmniTune (§10) | ✅ MVP | Repo `../omnitune-intellij`. Action+intention+toolwindow+settings (PasswordSafe)+replace+**Test Connection** (combo de perfiles desde backend). Inspection en vivo → F4. |
-| Tests (§12) | ✅ | 385 backend (unit+integration SQLite real+eval harness) + 13 plugin. |
+| Tests (§12) | ✅ | 395 backend (unit+integration SQLite real+eval harness+SSE stream+param inference) + 13 plugin. |
 | Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
 
 ---
@@ -458,7 +460,7 @@ que el dev audite la evidencia, no solo el veredicto.
 | Coste en unidades del planner, no en milisegundos. | Irrelevante para la decisión: comparamos dos queries en el MISMO motor y la MISMA conexión — la unidad se cancela en el ratio. |
 | SQLite no expone costes. | Caso B: solo transformaciones con equivalencia probada (semánticamente seguras por construcción, generalmente neutras-o-mejores); el resto se descarta. |
 | Las estadísticas de dev/test pueden no representar producción. | Decisión abierta §14.2: apuntar EXPLAIN a una réplica de producción (EXPLAIN no ejecuta — solo necesita las estadísticas, no los datos calientes). |
-| Parámetros sin valor real (`:pr` → NULL en el EXPLAIN). | El request acepta `params` con valores de muestra para un plan realista; F4: inferencia de valores típicos desde el profiling. |
+| Parámetros sin valor real (`:pr` → NULL en el EXPLAIN). | ✅ `param_inference.py` mapea cada placeholder no provisto a su columna (sqlglot) y sustituye un literal tipado desde el esquema — el planner usa su histograma en vez del camino NULL "0 filas". El request sigue aceptando `params` explícitos (ganan). Refinamiento por MCV/valor muestreado del profiling, pendiente. |
 
 **Evidencia futura (F4, eval harness):** dataset de queries lentas reales con métricas
 agregadas — `% casos con coste mejorado`, `equivalence_rate`, `false_rewrite_rate`
@@ -675,10 +677,12 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 - [x] Integration tests EXPLAIN real + eval harness (`equivalence_rate`, `false_rewrite_rate`)
 - [x] `spring_data`: parser de método derivado (`findByXAndY`) → HQL
 - [x] Despliegue Docker local (compose + perfiles + smoke E2E)
+- [x] SSE incremental real (LangGraph `OptimizeSessionGraph.astream`) — eventos por nodo
+- [x] Binding de `params` reales en EXPLAIN (`param_inference.py`: placeholder→columna→literal tipado)
 - [ ] `HibernateSidecarTranslator` (traducción exacta vía Hibernate real)
 - [ ] Validación de equivalencia por muestreo (no-prod)
 - [ ] Inspection en tiempo real (reglas estáticas, debounce)
-- [ ] Streaming de explicación markdown + SSE incremental (LangGraph)
+- [ ] Streaming token-a-token de la explicación markdown (requiere `LlmPort.stream_chat`)
 - [ ] Recomendación de índices con impacto estimado + dashboard
 - [ ] Plugin: test de `OptimizeQueryAction` con backend mock, render markdown de explicación,
       publicación en Marketplace

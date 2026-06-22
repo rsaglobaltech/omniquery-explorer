@@ -307,75 +307,79 @@ async def optimize(req: OptimizeRequest) -> OptimizeResponse:
     return _optimize_response_of(result)
 
 
+def _optimize_sse_payload(event: str, result) -> dict:
+    """Project the result-so-far onto the slice a given SSE event carries."""
+    payload = _optimize_response_of(result)
+    if event == "translated":
+        return {"original_sql": payload.original_sql}
+    if event == "plan_before":
+        return {
+            "plan_before": payload.plan_before.model_dump()
+            if payload.plan_before
+            else None,
+        }
+    if event == "findings":
+        return {"findings": [f.model_dump() for f in payload.findings]}
+    if event == "optimized":
+        return {
+            "original_sql": payload.original_sql,
+            "optimized_sql": payload.optimized_sql,
+            "was_rewritten": payload.was_rewritten,
+            "applied_rule": payload.applied_rule,
+            "equivalence_checked": payload.equivalence_checked,
+        }
+    if event == "plans":
+        return {
+            "plan_before": payload.plan_before.model_dump()
+            if payload.plan_before
+            else None,
+            "plan_after": payload.plan_after.model_dump()
+            if payload.plan_after
+            else None,
+            "improvement_ratio": payload.improvement_ratio,
+        }
+    if event == "done":
+        return {
+            "recommended_indexes": payload.recommended_indexes,
+            "explanation_markdown": payload.explanation_markdown,
+        }
+    return {}
+
+
 @app.post("/optimize/stream", tags=["optimize"], dependencies=[ApiKeyDep])
 async def optimize_stream(req: OptimizeRequest) -> StreamingResponse:
     """Same as /optimize, delivered as SSE for progressive IDE display.
 
-    Events: ``started`` → ``findings`` → ``optimized`` → ``plans`` →
-    ``done`` (or ``error``). Phase 2 emits them from the finished result;
-    truly incremental emission arrives with the LangGraph pipeline.
+    Events: ``started`` → ``translated`` → ``plan_before`` → ``findings`` →
+    ``optimized`` → ``plans`` → ``done`` (or ``error``). Emission is now
+    truly incremental: each event flushes as its LangGraph node finishes, so
+    findings reach the IDE while the rewrite/EXPLAIN work is still running.
     """
     url = _resolve_optimize_url(req)
     use_case = get_container().optimize_use_case(url)
 
     async def _producer() -> AsyncGenerator[str, None]:
-        task: asyncio.Task = asyncio.create_task(
-            use_case.optimize(_optimize_request_of(req, url))
-        )
+        # Drive the streaming use case inside a task so a client disconnect
+        # cancels the underlying graph (releasing pooled DB connections).
+        stream = use_case.optimize_stream(_optimize_request_of(req, url))
         yield _sse("started", {"language": req.language})
         try:
-            result = await task
+            async for event, result in stream:
+                if event == "error":
+                    yield _sse(
+                        "error",
+                        {"message": result.error if result else "unknown"},
+                    )
+                    return
+                yield _sse(event, _optimize_sse_payload(event, result))
         except asyncio.CancelledError:
-            task.cancel()
-            try:
-                await task
-            except BaseException:  # noqa: BLE001
-                pass
+            await stream.aclose()
             logger.info("optimize_stream cancelled by client")
             raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("optimize_stream failed")
             yield _sse("error", {"message": str(exc)})
             return
-
-        if result.error:
-            yield _sse("error", {"message": result.error})
-            return
-
-        payload = _optimize_response_of(result)
-        yield _sse(
-            "findings",
-            {"findings": [f.model_dump() for f in payload.findings]},
-        )
-        yield _sse(
-            "optimized",
-            {
-                "original_sql": payload.original_sql,
-                "optimized_sql": payload.optimized_sql,
-                "was_rewritten": payload.was_rewritten,
-                "applied_rule": payload.applied_rule,
-                "equivalence_checked": payload.equivalence_checked,
-            },
-        )
-        yield _sse(
-            "plans",
-            {
-                "plan_before": payload.plan_before.model_dump()
-                if payload.plan_before
-                else None,
-                "plan_after": payload.plan_after.model_dump()
-                if payload.plan_after
-                else None,
-                "improvement_ratio": payload.improvement_ratio,
-            },
-        )
-        yield _sse(
-            "done",
-            {
-                "recommended_indexes": payload.recommended_indexes,
-                "explanation_markdown": payload.explanation_markdown,
-            },
-        )
 
     return StreamingResponse(_producer(), media_type="text/event-stream")
 

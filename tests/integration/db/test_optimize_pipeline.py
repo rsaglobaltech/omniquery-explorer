@@ -125,3 +125,54 @@ async def test_dml_is_rejected_by_guard(sqlite_url: str):
     )
     assert result.error is not None
     assert "guard" in result.error.lower()
+
+
+@pytest.mark.asyncio
+async def test_stream_emits_phases_incrementally(sqlite_url: str):
+    """The LangGraph stream yields findings before the rewrite, and the
+    final streamed result matches the one-shot optimize()."""
+    req = OptimizationRequest(
+        original_query=(
+            "SELECT * FROM entity b WHERE b.id IN "
+            "(SELECT a.id FROM entity a WHERE a.pr = :pr)"
+        ),
+        language=QueryLanguage.SQL,
+        connection_url=sqlite_url,
+    )
+    events: list[str] = []
+    final = None
+    async for event, result in _use_case(sqlite_url).optimize_stream(req):
+        events.append(event)
+        final = result
+
+    assert events == [
+        "translated",
+        "plan_before",
+        "findings",
+        "optimized",
+        "plans",
+        "done",
+    ]
+    assert final is not None
+    assert final.applied_rule == "REDUNDANT_SELF_SUBQUERY"
+    assert final.was_rewritten
+    # findings reach the client before the (slower) rewrite/EXPLAIN result.
+    assert events.index("findings") < events.index("optimized")
+
+
+@pytest.mark.asyncio
+async def test_stream_ends_with_error_event_on_dml(sqlite_url: str):
+    events: list[str] = []
+    final = None
+    async for event, result in _use_case(sqlite_url).optimize_stream(
+        OptimizationRequest(
+            original_query="UPDATE entity SET pr = 'x'",
+            language=QueryLanguage.SQL,
+            connection_url=sqlite_url,
+        )
+    ):
+        events.append(event)
+        final = result
+
+    assert events == ["error"]
+    assert final is not None and "guard" in (final.error or "").lower()
