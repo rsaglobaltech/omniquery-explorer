@@ -7,7 +7,10 @@ from pathlib import Path
 import pytest
 
 from omniquery.config import CacheSettings
-from omniquery.domain.entities.optimization import OptimizationResult
+from omniquery.domain.entities.optimization import (
+    EntityMapping,
+    OptimizationResult,
+)
 from omniquery.infrastructure.cache.disk_cache import DiskCache
 from omniquery.infrastructure.cache.optimize_cache import OptimizeResultCache
 
@@ -62,3 +65,20 @@ class TestOptimizeResultCache:
         key = OptimizeResultCache.key("SELECT * FROM t", "sql", _URL_A)
         assert _URL_A not in key
         assert len(key) == 64
+
+    def test_partitioned_by_entity_mappings(self, cache: OptimizeResultCache):
+        mapping = (
+            EntityMapping(
+                entity="Order",
+                table="purchase_orders",
+                properties=(("customerId", "cust_id"),),
+            ),
+        )
+        cache.put("FROM Order o", "hql", _URL_A, _result(), mapping)
+        # Same query without (or with different) mappings translates
+        # differently → must miss.
+        assert cache.get("FROM Order o", "hql", _URL_A) is None
+        other = (EntityMapping(entity="Order", table="orders"),)
+        assert cache.get("FROM Order o", "hql", _URL_A, other) is None
+        hit = cache.get("FROM Order o", "hql", _URL_A, mapping)
+        assert hit is not None

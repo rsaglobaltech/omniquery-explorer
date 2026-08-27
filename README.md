@@ -328,6 +328,8 @@ Every knob is a typed Pydantic Setting. Source of truth: [`src/omniquery/config.
 |---------------------------|----------------------|----------------------------------------------|
 | `LLM_PROVIDER`            | `ollama`             | `ollama` · `openai` · `anthropic` · `bedrock` · `vertex`. |
 | `LLM_MODEL`               | `llama3.2:latest`    | Provider-specific model identifier.          |
+| `LLM_TRANSLATE_PROVIDER`  | _unset_              | Optional dedicated provider for HQL/JPQL→SQL translation (accuracy-critical). Falls back to `LLM_PROVIDER`. |
+| `LLM_TRANSLATE_MODEL`     | _unset_              | Optional dedicated model for translation (e.g. `gpt-4o`). Falls back to `LLM_MODEL`. |
 | `LLM_EMBEDDING_MODEL`     | `nomic-embed-text`   | Used by the semantic schema linker.          |
 | `LLM_TIMEOUT`             | `300.0`              | HTTP timeout in seconds.                     |
 | `LLM_MAX_RETRIES`         | `3`                  | Tenacity retry attempts on 5xx / 429.        |

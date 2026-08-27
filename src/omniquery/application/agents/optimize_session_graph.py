@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncGenerator
 from typing import Any, NotRequired
 
@@ -37,6 +38,7 @@ from omniquery.domain.entities.optimization import (
     QueryLanguage,
     QueryPlan,
     RewriteCandidate,
+    TranslationSource,
 )
 from omniquery.domain.ports.outbound.database_port import DatabasePort
 from omniquery.domain.ports.outbound.dialect_translator_port import (
@@ -70,6 +72,20 @@ logger = logging.getLogger(__name__)
 # A candidate must beat the original plan by at least this factor to win —
 # planner estimates jitter, so a hair-thin "improvement" is noise.
 _MIN_IMPROVEMENT = 1.05
+
+_INDEX_KEY = re.compile(r"create\s+(unique\s+)?index.*", re.IGNORECASE | re.DOTALL)
+
+
+def _index_key(recommendation: str) -> str:
+    """Normalised identity of an index recommendation.
+
+    Static rules phrase theirs as prose ("Add via your migration tool:
+    CREATE INDEX ...;") while the LLM returns bare DDL, so a plain string
+    comparison let the same index appear twice in the output.
+    """
+    match = _INDEX_KEY.search(recommendation)
+    ddl = match.group(0) if match else recommendation
+    return " ".join(ddl.split()).rstrip(";").lower()
 
 # Which SSE events each node emits once it finishes. ``finalize`` carries
 # the whole tail of the response so the IDE can paint the rewrite, plans
@@ -264,6 +280,7 @@ class OptimizeSessionGraph:
                     params=request.params,
                     goal=request.goal,
                     max_candidates=request.max_candidates,
+                    entity_mappings=request.entity_mappings,
                 )
             except spring_data_parser.SpringDataParseError as exc:
                 result.error = f"spring_data: {exc}"
@@ -316,8 +333,12 @@ class OptimizeSessionGraph:
             )
             with span("optimize.translate", language=request.language.value):
                 sql = await self._translator.to_sql(
-                    query_text, request.language, llm_schema
+                    query_text,
+                    request.language,
+                    llm_schema,
+                    request.entity_mappings,
                 )
+            result.translation_source = TranslationSource.LLM
         else:
             sql = query_text
 
@@ -447,11 +468,13 @@ class OptimizeSessionGraph:
                 )
             )
             result.explanation_markdown = output.explanation_markdown
-            result.recommended_indexes.extend(
-                i
-                for i in output.recommended_indexes
-                if i not in result.recommended_indexes
-            )
+            seen = {_index_key(i) for i in result.recommended_indexes}
+            for suggestion in output.recommended_indexes:
+                key = _index_key(suggestion)
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.recommended_indexes.append(suggestion)
             if output.candidate is not None:
                 winner, plan_after = await self._pick_winner(
                     request,

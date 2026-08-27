@@ -27,6 +27,10 @@ services:
       # LLM_PROVIDER=openai LLM_MODEL=gpt-4o-mini LLM_OPENAI_API_KEY=sk-…
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
       LLM_MODEL: ${LLM_MODEL:-llama3.2:latest}
+      # Optional stronger model just for HQL/JPQL→SQL translation (the
+      # accuracy-critical step). Empty → reuse LLM_PROVIDER/LLM_MODEL.
+      LLM_TRANSLATE_PROVIDER: ${LLM_TRANSLATE_PROVIDER:-}
+      LLM_TRANSLATE_MODEL: ${LLM_TRANSLATE_MODEL:-}
       LLM_OPENAI_API_KEY: ${LLM_OPENAI_API_KEY:-}
       LLM_OLLAMA_BASE_URL: http://ollama:11434
       OBS_LOG_LEVEL: INFO

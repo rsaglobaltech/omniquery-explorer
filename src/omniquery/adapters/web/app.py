@@ -244,6 +244,7 @@ def _resolve_optimize_url(req: OptimizeRequest) -> str:
 
 def _optimize_request_of(req: OptimizeRequest, url: str):
     from omniquery.domain.entities.optimization import (
+        EntityMapping,
         OptimizationRequest,
         QueryLanguage,
     )
@@ -254,6 +255,14 @@ def _optimize_request_of(req: OptimizeRequest, url: str):
         connection_url=url,
         params=req.params,
         goal=req.goal,
+        entity_mappings=tuple(
+            EntityMapping(
+                entity=m.entity,
+                table=m.table,
+                properties=tuple(m.properties.items()),
+            )
+            for m in req.entity_mappings
+        ),
     )
 
 
@@ -274,6 +283,7 @@ def _optimize_response_of(result) -> OptimizeResponse:
         was_rewritten=result.was_rewritten,
         applied_rule=result.applied_rule,
         equivalence_checked=result.equivalence_checked,
+        translation_source=result.translation_source.value,
         improvement_ratio=result.improvement_ratio,
         findings=[
             FindingModel(
@@ -311,7 +321,10 @@ def _optimize_sse_payload(event: str, result) -> dict:
     """Project the result-so-far onto the slice a given SSE event carries."""
     payload = _optimize_response_of(result)
     if event == "translated":
-        return {"original_sql": payload.original_sql}
+        return {
+            "original_sql": payload.original_sql,
+            "translation_source": payload.translation_source,
+        }
     if event == "plan_before":
         return {
             "plan_before": payload.plan_before.model_dump()

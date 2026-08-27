@@ -14,14 +14,31 @@ Environment = Literal["development", "staging", "production"]
 # best match.
 Language = Literal["en", "es", "auto"]
 
+# Every nested settings class reads the same .env file: pydantic-settings
+# only applies ``env_file`` to the class that declares it, so declaring it
+# solely on the root ``Settings`` would silently ignore .env for LLM_*, DB_*,
+# CACHE_*, ... (it worked in Docker only because compose exports real env vars).
+# Hence every class below repeats env_file/env_file_encoding.
+
 
 class LlmSettings(BaseSettings):
     """LLM provider configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="LLM_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="LLM_",
+        extra="ignore",
+    )
 
     provider: LlmProvider = "ollama"
     model: str = "llama3.2:latest"
+    # Optional dedicated model for HQL/JPQL → SQL translation. Faithful
+    # translation is the accuracy-critical LLM step of the optimizer, so
+    # it can run on a stronger model (e.g. gpt-4o / claude-sonnet) while
+    # rewriting/prose stay on the cheap default. Unset → main model.
+    translate_provider: LlmProvider | None = None
+    translate_model: str | None = None
     embedding_model: str = "nomic-embed-text"
     timeout: float = 300.0
     max_retries: int = 3
@@ -30,6 +47,12 @@ class LlmSettings(BaseSettings):
     # Generated SQL itself is always plain SQL — only the natural-
     # language wrappers around it follow this setting.
     language: Language = "auto"
+
+    @field_validator("translate_provider", "translate_model", mode="before")
+    @classmethod
+    def _empty_env_is_none(cls, v: object) -> object:
+        # docker-compose passes ${LLM_TRANSLATE_*:-} → empty string = unset.
+        return None if v == "" else v
 
     # Provider-specific
     ollama_base_url: str = "http://localhost:11434"
@@ -46,11 +69,28 @@ class LlmSettings(BaseSettings):
     vertex_project: str | None = None
     vertex_region: str = "us-east5"
 
+    def for_translation(self) -> LlmSettings | None:
+        """Settings for the dedicated translation LLM, or None when the
+        main model should be reused (no override configured)."""
+        if self.translate_provider is None and self.translate_model is None:
+            return None
+        return self.model_copy(
+            update={
+                "provider": self.translate_provider or self.provider,
+                "model": self.translate_model or self.model,
+            }
+        )
+
 
 class DatabaseSettings(BaseSettings):
     """Target database default connection."""
 
-    model_config = SettingsConfigDict(env_prefix="", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="",
+        extra="ignore",
+    )
 
     database_url: SecretStr | None = Field(default=None, alias="DATABASE_URL")
     statement_timeout_ms: int = Field(default=30_000, alias="DB_STATEMENT_TIMEOUT_MS")
@@ -60,7 +100,12 @@ class DatabaseSettings(BaseSettings):
 class CacheSettings(BaseSettings):
     """Local cache configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="CACHE_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="CACHE_",
+        extra="ignore",
+    )
 
     enabled: bool = True
     dir: Path = Path(".tmp/cache")
@@ -88,7 +133,12 @@ class SemanticCacheSettings(BaseSettings):
     out of date if the schema changed since it was first produced.
     """
 
-    model_config = SettingsConfigDict(env_prefix="SEMANTIC_CACHE_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="SEMANTIC_CACHE_",
+        extra="ignore",
+    )
 
     enabled: bool = False
     # Minimum cosine similarity to count as a hit. 0.92 keeps recall
@@ -115,7 +165,12 @@ class MemorySettings(BaseSettings):
       ``langgraph-checkpoint-sqlite`` package.
     """
 
-    model_config = SettingsConfigDict(env_prefix="MEMORY_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="MEMORY_",
+        extra="ignore",
+    )
 
     enabled: bool = False
     backend: Literal["memory", "sqlite"] = "memory"
@@ -125,7 +180,12 @@ class MemorySettings(BaseSettings):
 class PersistenceSettings(BaseSettings):
     """Internal persistence (sessions, query log) configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="PERSIST_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="PERSIST_",
+        extra="ignore",
+    )
 
     enabled: bool = True
     database_url: str = "sqlite+aiosqlite:///.tmp/omniquery.db"
@@ -134,7 +194,12 @@ class PersistenceSettings(BaseSettings):
 class WebSettings(BaseSettings):
     """HTTP adapter configuration (P0.3 rate-limit, CORS, etc.)."""
 
-    model_config = SettingsConfigDict(env_prefix="WEB_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="WEB_",
+        extra="ignore",
+    )
 
     # Requests per minute per identity (API key, or client IP when
     # unauthenticated routes are enabled). 0 disables the limiter.
@@ -151,7 +216,12 @@ class CostGuardSettings(BaseSettings):
     or row scan is unreasonable, and to cap per-session usage.
     """
 
-    model_config = SettingsConfigDict(env_prefix="COST_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="COST_",
+        extra="ignore",
+    )
 
     # Enable EXPLAIN-based plan inspection before executing the query.
     # Disabled by default since some users may not grant EXPLAIN privileges.
@@ -173,7 +243,12 @@ class PiiSettings(BaseSettings):
     - masked in any rows returned to the caller.
     """
 
-    model_config = SettingsConfigDict(env_prefix="PII_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="PII_",
+        extra="ignore",
+    )
 
     enabled: bool = True
     # Comma-separated regex list (parsed in PiiPolicy). Default covers
@@ -200,7 +275,12 @@ class ProfilesSettings(BaseSettings):
     (URLs contain ``,`` and ``:`` so comma is not a safe separator).
     """
 
-    model_config = SettingsConfigDict(env_prefix="PROFILES_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="PROFILES_",
+        extra="ignore",
+    )
 
     map: str = ""
 
@@ -227,7 +307,12 @@ class ProfilesSettings(BaseSettings):
 class ObservabilitySettings(BaseSettings):
     """Logging and tracing configuration."""
 
-    model_config = SettingsConfigDict(env_prefix="OBS_", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="OBS_",
+        extra="ignore",
+    )
 
     log_level: str = "INFO"
     log_payload_limit: int = 2000

@@ -137,6 +137,7 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
             request.original_query,
             request.language.value,
             request.connection_url,
+            request.entity_mappings,
         )
         if cached is not None:
             logger.info("optimize cache HIT")
@@ -152,6 +153,7 @@ class OptimizeQueryUseCase(QueryOptimizerUseCase):
             request.language.value,
             request.connection_url,
             result,
+            request.entity_mappings,
         )
 
     async def _persist(

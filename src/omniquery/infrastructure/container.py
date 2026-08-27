@@ -52,6 +52,15 @@ class Container:
         self._settings = settings or get_settings()
         configure_tracing(self._settings.observability)
         self._llm: LlmPort = resolve_llm_adapter(self._settings.llm)
+        # Translation is the accuracy-critical LLM step (a bad HQL→SQL
+        # translation poisons every downstream plan comparison), so it can
+        # run on a stronger model via LLM_TRANSLATE_PROVIDER/MODEL.
+        translate_settings = self._settings.llm.for_translation()
+        self._translate_llm: LlmPort = (
+            resolve_llm_adapter(translate_settings)
+            if translate_settings is not None
+            else self._llm
+        )
         raw_emb: EmbeddingPort = OllamaEmbeddingAdapter(
             model=self._settings.llm.embedding_model,
             base_url=self._settings.llm.ollama_base_url,
@@ -123,7 +132,7 @@ class Container:
             plan_analyzer=SqlPlanAnalyzerAdapter(),
             index_catalog=SqlIndexCatalogAdapter(),
             rewriter=LlmRewriterAdapter(self._llm),
-            translator=LlmHqlTranslatorAdapter(self._llm),
+            translator=LlmHqlTranslatorAdapter(self._translate_llm),
             budget=self._budget,
             pii=self._pii,
             store=self._store,

@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from omniquery.domain.entities.database_schema import DatabaseSchema
-from omniquery.domain.entities.optimization import QueryLanguage
+from omniquery.domain.entities.optimization import EntityMapping, QueryLanguage
 
 
 class DialectTranslatorPort(ABC):
@@ -21,6 +21,7 @@ class DialectTranslatorPort(ABC):
         query: str,
         language: QueryLanguage,
         schema: DatabaseSchema,
+        mappings: tuple[EntityMapping, ...] = (),
     ) -> str:
         """
         Translate ``query`` to a native SELECT for ``schema.engine``.
@@ -29,6 +30,8 @@ class DialectTranslatorPort(ABC):
             query:    Canonical query text (already through the extractor).
             language: HQL or JPQL — entity-name resolution differs slightly.
             schema:   Introspected schema; entity names map to its tables.
+            mappings: ORM mapping facts (entity→table, property→column);
+                      authoritative when present, convention otherwise.
 
         Returns:
             A native SQL SELECT preserving named parameters (``:param``).

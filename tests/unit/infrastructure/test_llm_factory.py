@@ -23,19 +23,26 @@ def test_ollama_default():
 
 
 def test_openai_requires_api_key():
+    # explicit None beats any key sitting in the developer's .env
     with pytest.raises(ValueError, match="LLM_OPENAI_API_KEY"):
-        resolve_llm_adapter(LlmSettings(provider="openai"))
+        resolve_llm_adapter(
+            LlmSettings(provider="openai", openai_api_key=None)
+        )
 
 
 def test_anthropic_requires_api_key():
     with pytest.raises(ValueError, match="LLM_ANTHROPIC_API_KEY"):
-        resolve_llm_adapter(LlmSettings(provider="anthropic"))
+        resolve_llm_adapter(
+            LlmSettings(provider="anthropic", anthropic_api_key=None)
+        )
 
 
 def test_vertex_requires_project():
     """Vertex must fail fast without LLM_VERTEX_PROJECT regardless of SDK install."""
     with pytest.raises(ValueError, match="LLM_VERTEX_PROJECT"):
-        resolve_llm_adapter(LlmSettings(provider="vertex"))
+        resolve_llm_adapter(
+            LlmSettings(provider="vertex", vertex_project=None)
+        )
 
 
 def test_bedrock_without_boto3_raises_runtime_error(monkeypatch: pytest.MonkeyPatch):

@@ -208,6 +208,14 @@ def optimize(
     goal: str | None = typer.Option(
         None, "--goal", "-g", help="Optimization goal hint passed to the rewriter."
     ),
+    mappings: str | None = typer.Option(
+        None,
+        "--mappings",
+        "-m",
+        help="JSON file with ORM entity mappings: "
+        '[{"entity": "Order", "table": "purchase_orders", '
+        '"properties": {"customerId": "cust_id"}}].',
+    ),
 ) -> None:
     """
     Analyse and rewrite a SQL/HQL/JPQL query for performance (developer assistant).
@@ -220,7 +228,8 @@ def optimize(
         omniquery optimize "SELECT * FROM orders WHERE id IN (SELECT id FROM orders WHERE status = 'x')"\n
         omniquery optimize --file slow_query.hql --lang hql\n
         omniquery optimize --file repo_snippet.java --lang hql --goal "reduce p99 latency"\n
-        omniquery optimize "Order#findByStatusOrderByCreatedAtDesc" --lang spring_data
+        omniquery optimize "Order#findByStatusOrderByCreatedAtDesc" --lang spring_data\n
+        omniquery optimize --file slow_query.hql --lang hql --mappings entity_mappings.json
     """
     if lang.lower() not in {"sql", "hql", "jpql", "spring_data"}:
         raise typer.BadParameter(
@@ -233,8 +242,36 @@ def optimize(
         from pathlib import Path
 
         query = Path(file).read_text(encoding="utf-8")
+    entity_mappings = _load_entity_mappings(mappings)
     connection_url = _require_url(url)
-    asyncio.run(_run_optimize(query or "", connection_url, lang.lower(), goal))
+    asyncio.run(
+        _run_optimize(
+            query or "", connection_url, lang.lower(), goal, entity_mappings
+        )
+    )
+
+
+def _load_entity_mappings(path: str | None):
+    """Parse a --mappings JSON file into domain EntityMapping tuples."""
+    from omniquery.domain.entities.optimization import EntityMapping
+
+    if path is None:
+        return ()
+    import json
+    from pathlib import Path
+
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return tuple(
+            EntityMapping(
+                entity=m["entity"],
+                table=m["table"],
+                properties=tuple(dict(m.get("properties", {})).items()),
+            )
+            for m in raw
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise typer.BadParameter(f"--mappings: invalid file ({exc})") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +320,11 @@ async def _run_ask(
 
 
 async def _run_optimize(
-    query: str, connection_url: str, lang: str, goal: str | None
+    query: str,
+    connection_url: str,
+    lang: str,
+    goal: str | None,
+    entity_mappings=(),
 ) -> None:
     from omniquery.domain.entities.optimization import (
         OptimizationRequest,
@@ -298,6 +339,7 @@ async def _run_optimize(
         language=QueryLanguage(lang),
         connection_url=connection_url,
         goal=goal,
+        entity_mappings=tuple(entity_mappings),
     )
 
     with Progress(
@@ -335,6 +377,18 @@ async def _run_optimize(
 
     console.print("[bold]SQL original:[/bold]")
     print_sql(result.original_sql)
+    if result.translation_source.value == "llm":
+        warning = (
+            "[yellow]⚠ SQL traducido heurísticamente por LLM — puede no ser "
+            "idéntico al que Hibernate genera. Revísalo antes de aplicarlo."
+        )
+        if not request.entity_mappings:
+            # Only worth suggesting when the user did not already send them.
+            warning += (
+                " Pasa --mappings con los @Table/@Column reales para anclar "
+                "tablas y columnas."
+            )
+        console.print(warning + "[/yellow]")
 
     if result.was_rewritten:
         console.print("[bold green]SQL optimizado:[/bold green]")

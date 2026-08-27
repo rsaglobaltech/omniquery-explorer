@@ -63,6 +63,19 @@ class ProfileCheckResponse(BaseModel):
     error: str | None = None
 
 
+class EntityMappingModel(BaseModel):
+    """ORM mapping facts for one entity (from @Entity/@Table/@Column).
+
+    Sent by the IDE plugin so the HQL translator uses the project's real
+    table/column names instead of guessing by naming convention.
+    """
+
+    entity: str = Field(min_length=1, max_length=256)
+    table: str = Field(min_length=1, max_length=256)
+    # property name → column name; only explicitly mapped ones needed.
+    properties: dict[str, str] = Field(default_factory=dict)
+
+
 class OptimizeRequest(BaseModel):
     """Query-optimization request (developer assistant / OmniTune plugin).
 
@@ -79,6 +92,9 @@ class OptimizeRequest(BaseModel):
     connection_url: SecretStr | None = None
     params: dict[str, Any] | None = None
     goal: str | None = Field(default=None, max_length=500)
+    entity_mappings: list[EntityMappingModel] = Field(
+        default_factory=list, max_length=100
+    )
 
 
 class FindingModel(BaseModel):
@@ -101,6 +117,9 @@ class OptimizeResponse(BaseModel):
     was_rewritten: bool
     applied_rule: str | None = None
     equivalence_checked: bool
+    # "none" when the input was native SQL; "llm" when original_sql came
+    # from heuristic translation — clients must flag it "review manually".
+    translation_source: str = "none"
     improvement_ratio: float | None = None
     findings: list[FindingModel]
     plan_before: PlanModel | None = None

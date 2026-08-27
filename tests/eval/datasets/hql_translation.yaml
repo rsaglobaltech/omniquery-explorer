@@ -1,0 +1,81 @@
+# HQL/JPQL → SQL translation accuracy dataset.
+#
+# Each case runs through LlmHqlTranslatorAdapter against the
+# optimize_workload.sql fixture schema (tables: customers, orders) and is
+# scored with cheap structural checks instead of exact SQL equality —
+# legitimate translations vary (alias.* vs column list), but the failure
+# modes we hunt (wrong tables, invented columns, `=` mutated into
+# `LIKE LOWER`, dropped params) are all detectable:
+#
+#   tables:           referenced tables must be exactly this set
+#   must_contain:     lowercase whitespace-normalized substrings
+#   must_not_contain: same, for known corruption patterns
+#
+# `mappings` mirrors the entity_mappings request field (authoritative
+# @Table/@Column facts from the IDE plugin).
+cases:
+  - id: simple_equality_stays_equality
+    language: hql
+    query: "SELECT o FROM Order o WHERE o.status = :status"
+    tables: [orders]
+    must_contain: ["= :status"]
+    # The documented llama3.2 failure: '=' rewritten as LIKE LOWER(...).
+    must_not_contain: ["like", "lower("]
+
+  - id: camel_case_property_to_snake_column
+    language: hql
+    query: "SELECT o FROM Order o WHERE o.customerId = :cid"
+    tables: [orders]
+    must_contain: ["customer_id", ":cid"]
+
+  - id: association_path_becomes_join
+    language: hql
+    query: "SELECT o FROM Order o WHERE o.customer.country = :country"
+    tables: [orders, customers]
+    must_contain: ["country", ":country"]
+
+  - id: in_subquery_shape_preserved
+    language: jpql
+    query: >-
+      SELECT c FROM Customer c WHERE c.id IN
+      (SELECT o.customerId FROM Order o WHERE o.total > :min)
+    tables: [customers, orders]
+    must_contain: [":min"]
+
+  - id: group_by_aggregate
+    language: hql
+    query: "SELECT o.status, COUNT(*) FROM Order o GROUP BY o.status"
+    tables: [orders]
+    must_contain: ["group by", "count"]
+
+  - id: order_by_desc_snake_case
+    language: hql
+    query: >-
+      SELECT o FROM Order o WHERE o.status = :status
+      ORDER BY o.createdAt DESC
+    tables: [orders]
+    must_contain: ["order by", "created_at", "desc"]
+
+  - id: authoritative_mapping_overrides_convention
+    language: jpql
+    query: "SELECT p FROM Purchase p WHERE p.state = :state"
+    mappings:
+      - entity: Purchase
+        table: orders
+        properties:
+          state: status
+    tables: [orders]
+    must_contain: ["status", ":state"]
+    must_not_contain: ["purchase"]
+
+  - id: mapped_column_rename
+    language: hql
+    query: "SELECT p FROM Purchase p WHERE p.buyerId = :bid"
+    mappings:
+      - entity: Purchase
+        table: orders
+        properties:
+          buyerId: customer_id
+    tables: [orders]
+    must_contain: ["customer_id", ":bid"]
+    must_not_contain: ["buyer"]

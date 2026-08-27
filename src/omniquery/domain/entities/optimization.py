@@ -20,6 +20,32 @@ class FindingSeverity(str, Enum):
     CRITICAL = "critical"
 
 
+class TranslationSource(str, Enum):
+    """How ``original_sql`` was obtained from the submitted query."""
+
+    NONE = "none"  # query was already native SQL
+    LLM = "llm"  # heuristic LLM translation — not guaranteed faithful
+
+
+@dataclass(frozen=True)
+class EntityMapping:
+    """
+    ORM mapping facts for one entity, as extracted from its annotations
+    (``@Entity``/``@Table``/``@Column``) by the IDE plugin.
+
+    Closes the information gap of heuristic HQL translation: without it
+    the translator guesses table/column names by naming convention, which
+    breaks on custom ``@Table``/``@Column`` names.
+
+    ``properties`` maps property name → column name; only explicitly
+    mapped properties need to be listed (convention covers the rest).
+    """
+
+    entity: str
+    table: str
+    properties: tuple[tuple[str, str], ...] = ()
+
+
 @dataclass(frozen=True)
 class OptimizationRequest:
     """
@@ -32,6 +58,8 @@ class OptimizationRequest:
         params:         Optional bind-parameter sample values for a realistic EXPLAIN.
         goal:           Optional free-text optimization goal (e.g. "reduce latency").
         max_candidates: Cap on rewrite candidates evaluated via EXPLAIN.
+        entity_mappings: ORM mapping facts from the IDE plugin; ground the
+                         HQL/JPQL translator on real table/column names.
     """
 
     original_query: str
@@ -40,6 +68,7 @@ class OptimizationRequest:
     params: dict[str, Any] | None = None
     goal: str | None = None
     max_candidates: int = 5
+    entity_mappings: tuple[EntityMapping, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -129,6 +158,9 @@ class OptimizationResult:
     equivalence_checked: bool = False
     improvement_ratio: float | None = None
     applied_rule: str | None = None
+    # LLM-translated SQL is heuristic: clients must present the result as
+    # "review manually" whenever this is not NONE.
+    translation_source: TranslationSource = TranslationSource.NONE
     error: str | None = None
 
     @property
