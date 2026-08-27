@@ -53,13 +53,58 @@ crudo + `?1` → extraído → colapsado por `REDUNDANT_SELF_SUBQUERY`, 0 LLM) y
   `REDUNDANT_SELF_SUBQUERY` probado; spring_data E2E con llama3.2; persistencia
   verificada en `/data/omniquery.db`. API key default dev: `dev-key` (override por `.env`).
 
+### Fidelidad de traducción — HECHO 2026-07-02 (alternativa al sidecar)
+
+Decisión: antes de invertir en el sidecar Hibernate (coste oculto: necesita el classpath
+del proyecto del usuario + su versión de Hibernate → sidecar por proyecto), cerrar el gap
+por las dos vías baratas y **medirlo**:
+
+- ✅ **LLM dedicado para traducción**: `LLM_TRANSLATE_PROVIDER`/`LLM_TRANSLATE_MODEL`
+  (config + `Container`); solo el nodo `translate` usa el modelo fuerte (p.ej. `gpt-4o`),
+  rewrite/prosa siguen en el barato. Fallback: modelo principal.
+- ✅ **`entity_mappings` en el request** (dominio `EntityMapping`, HTTP, CLI `--mappings`):
+  el plugin manda los `@Table`/`@Column` reales y el prompt los marca AUTORITATIVOS —
+  cierra el gap de información (naming custom), que no es de inteligencia del modelo.
+  La clave del cache de resultados incluye los mappings. Pieza reutilizable para
+  `N_PLUS_ONE`/`EAGER_FETCH_ABUSE` (mismas anotaciones).
+- ✅ **`translation_source`** (`none|llm`) en resultado/response/SSE `translated`:
+  el cliente debe presentar "revisa manualmente" cuando hubo traducción heurística.
+- ✅ **Eval harness de traducción** (`tests/eval/test_hql_translation_harness.py`,
+  dataset YAML 8 casos, gated `OMNIQUERY_EVAL_LLM=1`): checks estructurales por caso
+  (tablas exactas, `must_contain`/`must_not_contain` — caza el `=`→`LIKE LOWER`,
+  camelCase sin traducir, mappings ignorados); métrica `translation_accuracy` ≥
+  `EVAL_TRANSLATION_MIN_ACCURACY` (default 0.9).
+- ✅ **Baseline corrido 2026-08-27** (`gpt-4o-mini` + `entity_mappings`):
+  `translation_accuracy = 1.00` (8/8, incluidos los casos que cazaban `=`→`LIKE LOWER`,
+  camelCase sin traducir y mappings ignorados). Pendiente solo el número de `llama3.2`
+  (requiere Ollama/Docker levantado; no disponible en la máquina donde se corrió).
+  **Decisión: el sidecar Hibernate queda descartado por defecto** — un modelo cloud barato
+  con mappings autoritativos ya traduce fiel. Se reabre solo si el número de un modelo
+  local cae por debajo de 0.9 y ese escenario (100% offline) resulta obligatorio.
+- ✅ **Pasada de pruebas completa 2026-08-27**: 413 unit/integration + eval harnesses con
+  LLM real (`OMNIQUERY_EVAL_LLM=1` → 14 tests, optimize + traducción), smoke CLI (SQL,
+  HQL+mappings, spring_data) y HTTP (`/health`, `/profiles`, `/profiles/local/check`,
+  `POST /optimize`, SSE completo, perfil desconocido → 400, `/docs` → 200) sobre SQLite
+  sembrado con `tests/eval/fixtures/optimize_workload.sql`. Plugin: 13 tests verdes,
+  `clean buildPlugin` OK y **`verifyPlugin` → Compatible con IC-242.24807.4**
+  (dynamic-plugin eligible). Bugs cazados y corregidos en la pasada:
+  índices recomendados duplicados (regla en prosa vs DDL del LLM → dedupe normalizado,
+  `_index_key` + 5 tests) y el aviso de traducción del CLI que pedía `--mappings` aun
+  habiéndolos pasado. En el plugin, `verifyPlugin` no estaba configurado (`ides`) y el
+  nombre llevaba em dash `—`, carácter que el Marketplace rechaza → renombrado a `-`.
+- ✅ **Fix `.env`**: `env_file` estaba declarado solo en el `Settings` raíz, así que
+  pydantic-settings ignoraba `.env` para las clases anidadas (`LLM_*`, `DB_*`, `CACHE_*`…);
+  funcionaba en Docker solo porque compose exporta env vars reales. Ahora cada clase
+  anidada declara `env_file`; tests de settings/llm_factory aislados del `.env` del dev.
+
 ### Qué falta
 
-**Backend:** sidecar Hibernate (traducción fiel — llama3.2 traduce HQL impreciso,
-p.ej. `=` → `LIKE LOWER`) · equivalencia por muestreo en réplica · ~~SSE incremental real
+**Backend:** ~~sidecar Hibernate~~ (descartado: eval de traducción 8/8 con `gpt-4o-mini` +
+mappings) · equivalencia por muestreo en réplica · ~~SSE incremental real
 (LangGraph)~~ ✅ hecho · streaming token-a-token de la explicación (requiere
 `LlmPort.stream_chat`) · reglas `N_PLUS_ONE`/`EAGER_FETCH_ABUSE`
-(necesitan anotaciones de entidad desde el plugin) · ~~binding de `params` reales en
+(el request ya acepta `entity_mappings`; falta que el plugin extraiga asociaciones/fetch
+y las reglas los consuman) · ~~binding de `params` reales en
 EXPLAIN~~ ✅ hecho (`param_inference.py`: placeholder→columna→literal tipado; refinamiento
 por MCV/profiling pendiente).
 
@@ -87,7 +132,7 @@ en Marketplace.
 | Endpoints perfiles (extra) | ✅ | `GET /profiles` (ids+dialecto, sin URL) y `GET /profiles/{id}/check` (ping server-side, errores sanitizados). |
 | Swagger/OpenAPI (extra) | ✅ | `/docs` + `/redoc`; Authorize para `X-API-Key` vía `APIKeyHeader`; tags `health/eda/optimize/profiles`. |
 | Plugin OmniTune (§10) | ✅ MVP | Repo `../omnitune-intellij`. Action+intention+toolwindow+settings (PasswordSafe)+replace+**Test Connection** (combo de perfiles desde backend). Inspection en vivo → F4. |
-| Tests (§12) | ✅ | 395 backend (unit+integration SQLite real+eval harness+SSE stream+param inference) + 13 plugin. |
+| Tests (§12) | ✅ | 413 backend (unit+integration SQLite real+eval harness+SSE stream+param inference) + 13 plugin. |
 | Bonus | ✅ | Fix `sql_guard.referenced_tables`: alias de CTE ya no cuentan como tablas. |
 
 ---
@@ -679,7 +724,12 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 - [x] Despliegue Docker local (compose + perfiles + smoke E2E)
 - [x] SSE incremental real (LangGraph `OptimizeSessionGraph.astream`) — eventos por nodo
 - [x] Binding de `params` reales en EXPLAIN (`param_inference.py`: placeholder→columna→literal tipado)
-- [ ] `HibernateSidecarTranslator` (traducción exacta vía Hibernate real)
+- [x] Fidelidad de traducción sin sidecar: `LLM_TRANSLATE_*`, `entity_mappings`
+      autoritativos (HTTP/CLI/dominio), `translation_source` en respuesta, eval harness
+      de traducción (gated por `OMNIQUERY_EVAL_LLM=1`)
+- [x] Baseline del eval de traducción: `gpt-4o-mini` + mappings → `translation_accuracy 1.00`
+- [ ] ~~`HibernateSidecarTranslator`~~ **descartado** (el eval lo hace innecesario);
+      reabrir solo si un modelo 100% local no llega a 0.9
 - [ ] Validación de equivalencia por muestreo (no-prod)
 - [ ] Inspection en tiempo real (reglas estáticas, debounce)
 - [ ] Streaming token-a-token de la explicación markdown (requiere `LlmPort.stream_chat`)
@@ -692,6 +742,9 @@ Repo nuevo separado (no Python): `omnitune-intellij/`.
 ## 14. Decisiones abiertas
 
 1. **Traducción HQL**: LLM heurístico (rápido) vs sidecar Hibernate (fiel) → MVP heurístico.
+   *Update 2026-07-02:* reforzado con modelo dedicado (`LLM_TRANSLATE_*`) + `entity_mappings`
+   autoritativos; el eval harness de traducción decide con datos si el sidecar sigue vivo.
+   *Cerrado 2026-08-27:* eval 8/8 con `gpt-4o-mini` → **sidecar descartado**.
 2. **EXPLAIN en prod vs réplica**: EXPLAIN no ejecuta pero usa estadísticas reales; ¿apuntar a réplica?
 3. **Equivalencia por ejecución**: solo no-prod; ¿hay réplica disponible?
 4. **Dialecto prioritario**: el repo cubre PG/MySQL/Oracle/SQLite/DuckDB; ¿cuál primero?
